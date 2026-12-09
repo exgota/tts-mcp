@@ -1,0 +1,130 @@
+# Architecture
+
+```
+Claude Code hooks → tts-mcp hook ──┐
+agent → tts-mcp mcp (stdio) ───────┴→ ~/.local/share/tts-mcp/tts.sock → tts-mcp daemon (launchd) → default output
+```
+
+One Swift binary plays every role. A single `launchd` user agent (`tts-mcp daemon`) keeps the
+Core ML models loaded, queues alerts from every agent and speaks them one at a time on macOS's
+current default output. Urgent alerts go ahead of waiting normal ones.
+
+Two kinds of client feed it, both short-lived and both returning at once:
+
+- **Hooks.** Each Claude Code lifecycle event starts `tts-mcp hook`, which reads the event from
+  standard input, decides in a few microseconds whether it deserves silence, the chime or one
+  spoken line, sends that to the socket and exits. A few bytes per session in
+  `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` remember when the turn began and what was last
+  announced. The daemon holds no extra memory for hooks.
+- **MCP.** Each agent's MCP client starts `tts-mcp mcp`, a stdio server with the `speak` and
+  `tts_status` tools that forwards requests over the Unix socket.
+
+The silence guards (microphone, Focus, headphones) run in the daemon just before an alert plays,
+so they apply to every client and see the moment the sound would start.
+
+## Engineering choices
+
+Measured on a base M4 Mac mini (16 GB, macOS 27.0.1) with the release build.
+
+- **Staged Core ML over FluidAudio.** Against [FluidAudio](https://github.com/FluidInference/FluidAudio)'s
+  Kokoro pipeline, the staged static-shape packages from
+  [mattmireles/kokoro-coreml](https://github.com/mattmireles/kokoro-coreml) were faster at every
+  length (about 72 ms against 100 ms for a 3 s clip), loaded in under 1 s against 34 s, and used a
+  fraction of the disk.
+- **Placement.** Duration and pitch run in FP32 on the CPU; the decoder and vocoder run in FP16 on
+  the Neural Engine; nothing runs on the GPU. Against the FP32 model, the 12-layer ALBERT inside the
+  duration front loses 1.8 to 4.2 dB of signal-to-noise in FP16 on the Neural Engine (the loss comes
+  from its output `d_en`; the text-encoder CNN beside it is fine), and the pitch back loses 10 dB.
+  Pooled over 65 clips this placement scores 42.5 dB (worst clip 37.2), against 40.4 dB (worst
+  35.7) for the earlier GPU placement.
+- **Split decoder front.** The decoder front is the split Neural Engine package, one function per
+  bucket. It costs 59 MB of disk over a single shared-weights package and is worth about 1.4 dB; it
+  also lifted the worst clip from 30.6 to 37.2 dB.
+- **Short bucket.** A 2 s bucket (80 frames, a one-row folded vocoder) serves alerts of two or
+  three words. Its vocoder takes 33 ms against 45 ms for the 3 s bucket. The duration front has
+  capacities for 32, 64 and 128 tokens, so a short text does not pay for a long one.
+- **Bucket fitting.** A smaller bucket's vocoder takes about two thirds of the next one's time or
+  less, and a typical alert overruns a bucket by a few frames. Alerts up to 12% over a bucket give
+  up time from pauses and the final sound.
+- **Leading silence stays.** The model mutes its first quarter second whatever it holds, so
+  shortening that silence cuts off the first word.
+- **Chime first.** The chime starts as soon as an alert reaches the front of the queue and the
+  words are synthesized under it, so synthesis shorter than the chime (about a quarter second) is
+  not heard.
+- **After a quiet spell.** A throwaway pass wakes the Neural Engine under the CPU stages when the
+  last alert finished more than 5 s ago; back to back it would compete with the stages it is meant
+  to help. It reuses the loaded 3 s decoder, so it costs no extra memory.
+- **Where the time goes.** A typical 3 s alert takes about 92 ms: duration 33, pitch 7, decoder 2,
+  vocoder 45. The FP32 duration front is the largest stage. Called back to back it takes 11 ms, but
+  between alerts it takes 25 to 35 ms, because the CPU has dropped to a low performance state. A
+  spinner thread, a Neural Engine keep-alive loop, a matrix-engine pre-warm, thread quality of
+  service, a real-time thread policy and an activity assertion, all inside the render, changed
+  nothing measurable. Spinning before the timed window starts helps by 8 to 10 ms but is not
+  honest, so it is not used.
+- **Resting memory.** The 2 s and 3 s buckets stay loaded. The 7 s bucket loads when an alert needs
+  it (a text length estimate starts the load under the duration stage) and unloads after 60 s
+  without one. The pronunciation lexicon is held as sorted byte blocks instead of a dictionary of
+  strings. A first alert longer than 3 s after the unload takes 50 to 90 ms longer.
+- **Disk.** Core ML's compile cache keeps a full copy of the FP32 weights per function, so each
+  capacity of an FP32 stage costs its weight size twice, once in the models and once in the cache.
+  Two more duration capacities (48 and 96 tokens) saved about 1.6 ms for a typical alert and cost
+  115 MB of cache, so they were dropped.
+- **Hybrid generator (tried, not kept).** The hybrid generator in `mattmireles/kokoro-coreml`
+  (Neural Engine convolutions, Metal kernels for the rest) takes a 7 s alert from 149 to 104 ms
+  warm at the same signal-to-noise. It costs 160 to 175 MB resident (about 420 MB peak), loads
+  340 ms slower and holds memory after it is unloaded, and it does not help 3 s alerts. A 7 s alert
+  is rare, so the memory is not worth it.
+- **Hooks in the foreground.** Claude Code kills background (`async`) hooks when it exits, which
+  loses the last announcement of a session that ends after its turn (seen with `claude -p`). So the
+  hooks run in the foreground; with the `foundation_models` summarizer the hook hands the summary
+  to a detached copy of itself and returns at once.
+- **Focus from the clients.** macOS records each Focus that is on in
+  `~/Library/DoNotDisturb/DB/Assertions.json`. That folder is privacy-protected: a process started
+  by launchd gets "Operation not permitted", while the processes Claude Code and T3 Code start can
+  read it. So every client reads it (about 0.2 ms) and sends the answer with its request; the daemon
+  falls back to its own read.
+- **Microphone per process.** Core Audio lists each audio client and whether it records (macOS 14.2
+  and later), so music on a headset with a microphone does not count, and the daemon's own playback
+  never does. A device-level check skips the per-process scan while no input device runs: about
+  0.04 ms, against about 2 ms for the scan.
+
+## Model pack
+
+The models come prebuilt from [huggingface.co/exgota/tts-mcp-models](https://huggingface.co/exgota/tts-mcp-models)
+(355 MB, tag `v1.2`). Nothing is compiled at install time, and every file is checked against
+`Scripts/model_manifest.sha256` wherever it comes from.
+
+`Scripts/model_export/export_models.sh <folder>` rebuilds the pack from the Kokoro-82M weights and
+the pinned kokoro-coreml files (`Scripts/model_export/artifact_manifest.sha256`) in about 80 s after
+downloads, and writes its manifest beside it. A rebuild gives byte-identical compiled programs
+(`model.mil`) and weights; only Core ML compiler metadata differs (key order, a class name, an
+analytics hash), so the published files and `Scripts/model_manifest.sha256` pin one specific build.
+`Scripts/model_export/model_card.md` becomes the pack's `README.md`. To publish a new pack: build
+it, copy its manifest to `Scripts/model_manifest.sha256`, upload the folder and tag it.
+
+## Installed files
+
+| Path | Purpose |
+| --- | --- |
+| `~/.local/bin/tts-mcp` | the binary (`mcp`, `daemon`, `hook`, `say`, `status`) |
+| `~/.local/share/tts-mcp/` | models, `tts.sock`, `daemon.log` (rotates at 1 MB) |
+| `~/.config/tts-mcp/lexicon.json` | pronunciation overrides, kept across updates and uninstall |
+| `~/.config/tts-mcp/notifications.json` | hook and guard settings (optional), kept likewise |
+| `~/.claude/settings.json` | the hook entries, from `Scripts/install_hooks.py` |
+| `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` | when each session's turn began and was last announced |
+| `~/Library/LaunchAgents/local.tts_mcp.daemon.plist` | `launchd` user agent, restarts 1 s after a crash |
+| `~/Library/Caches/tts-mcp/` | the programs Core ML compiles for this Mac |
+| `~/.local/src/tts-mcp/` | source checkout, when installed with `install_from_source.sh` |
+
+The first start after an install or a macOS update takes about 15 s while Core ML compiles for the
+chip. Later starts take 1 to 2 s.
+
+## Limits
+
+- Alerts queued or playing when the daemon is killed are lost.
+- An alert the microphone guard silences is dropped, not held until the microphone is free.
+- A Focus started by a schedule or an automation was not tested; only one switched on by hand was
+  seen in `Assertions.json`.
+- A Bluetooth speaker cannot be told apart from headphones.
+- Text is cut at 1,200 characters. This is for notifications, not audiobooks.
+- English only. Apple Silicon only: macOS 15 or later to run, Xcode 26 or later to build.

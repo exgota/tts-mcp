@@ -1,0 +1,102 @@
+import Foundation
+import SpeechEngine
+
+enum ServiceConfiguration {
+    static let version = "1.3.0"
+    static let agentLabel = "local.tts_mcp.daemon"
+    /// Alerts waiting to play. A request beyond this is refused, never silently discarded.
+    static let queueLimit = 100
+
+    private static let home = FileManager.default.homeDirectoryForCurrentUser
+
+    static let dataDirectory: URL =
+        ProcessInfo.processInfo.environment["TTS_MCP_DATA_DIRECTORY"].map { URL(fileURLWithPath: $0) }
+        ?? home.appendingPathComponent(".local/share/tts-mcp")
+    static let modelDirectory = dataDirectory.appendingPathComponent("models")
+    static let socketPath = dataDirectory.appendingPathComponent("tts.sock").path
+    static let lockPath = dataDirectory.appendingPathComponent("daemon.lock").path
+    static let logURL = dataDirectory.appendingPathComponent("daemon.log")
+    static let lexiconURL = home.appendingPathComponent(".config/tts-mcp/lexicon.json")
+    /// Where Core ML keeps the programs it compiles for this process, one folder per macOS build.
+    static let compileCacheDirectory = home.appendingPathComponent(
+        "Library/Caches/tts-mcp/com.apple.e5rt.e5bundlecache")
+}
+
+struct ServiceRequest: Codable {
+    /// `chime` plays the priority's chime with no words after it. `interrupt` is a new prompt in
+    /// `session`: it stops and clears the alerts that prompt makes obsolete (`PromptInterruption`).
+    enum Command: String, Codable { case speak, chime, status, interrupt }
+    var command: Command
+    var text: String?
+    var voice: String?
+    var speed: Float?
+    var priority: AlertPriority?
+    /// Playback gain from 0 to 1. Not exposed to agents; the benchmark uses 0 to stay silent.
+    var volume: Float?
+    /// The Claude Code session an alert belongs to, from the hooks; nil for `speak` and `say`.
+    var session: String?
+    /// Whether a Focus is on, as the client read it. macOS keeps the Focus state where a launchd
+    /// agent may not read it ("Operation not permitted"), while the agent processes that run the
+    /// clients may; `ServiceClient` fills it in.
+    var focusActive: Bool?
+}
+
+struct ServiceReply: Codable {
+    var ok: Bool
+    var error: String?
+    var identifier: Int?
+    var ahead: Int?
+    var status: ServiceStatus?
+    /// `interrupt`: alerts stopped while playing or removed while waiting.
+    var stopped: Int?
+}
+
+struct AlertRecord: Codable {
+    var identifier: Int
+    var priority: AlertPriority
+    var characters: Int
+    var enqueuedAt: Double
+    var startedAt: Double?
+    var finishedAt: Double?
+    var synthesisMilliseconds: Double?
+    var stages: String?
+    var audioSeconds: Double?
+    var playbackAttempts: Int?
+    var outputDevice: String?
+    var error: String?
+    var session: String?
+    var voice: String?
+    /// What was played after the silence guards: speech, chime or silent.
+    var loudness: String?
+    /// Why the guards made it quieter than asked.
+    var guardReason: String?
+    /// A new prompt stopped it while it played or removed it while it waited.
+    var interrupted: Bool?
+}
+
+struct ServiceStatus: Codable {
+    var version: String
+    var processIdentifier: Int32
+    var state: String
+    var uptimeSeconds: Double
+    var queued: Int
+    var speaking: Bool
+    var completed: Int
+    var failed: Int
+    var interrupted: Int
+    var footprintBytes: UInt64
+    var peakFootprintBytes: UInt64
+    var outputDevice: String?
+    var voices: [String]
+    var listening: ListeningSnapshot
+    var recent: [AlertRecord]
+}
+
+/// What the silence guards would see now, read for every status request.
+struct ListeningSnapshot: Codable {
+    /// on, off, or unknown when neither the asking client nor the daemon can read the Focus state.
+    var focus: String
+    /// Apps recording from the microphone, exempt or not.
+    var microphoneInUseBy: [String]
+    var headphones: Bool?
+}

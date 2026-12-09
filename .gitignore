@@ -1,0 +1,5 @@
+.build/
+*.xcodeproj
+.swiftpm/
+Samples/
+ModelPack/

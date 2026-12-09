@@ -1,0 +1,14 @@
+[
+  { "id": "held-01", "text": "PR #418 has 2 failing checks.", "expected": "P R number four eighteen has two failing checks.", "accept": ["P R number four hundred eighteen has two failing checks."] },
+  { "id": "held-02", "text": "Bumped github-mcp to v2.0.3.", "expected": "Bumped Git Hub M C P to version two point zero point three." },
+  { "id": "held-03", "text": "The Swift build took 94s and used 2.1 GB of RAM.", "expected": "The Swift build took ninety four seconds and used two point one gigabytes of RAM." },
+  { "id": "held-04", "text": "Blocked: the SSH key for the staging server expired.", "expected": "Blocked. The S S H key for the staging server expired." },
+  { "id": "held-05", "text": "Haiku 5.5 summarized 128 files in the payments-api repo.", "expected": "Haiku five point five summarized one hundred twenty eight files in the payments A P I repo." },
+  { "id": "held-06", "text": "The open-source-docs site is live on Cloudflare.", "expected": "The open source docs site is live on Cloudflare." },
+  { "id": "held-07", "text": "CPU usage stayed under 12% during the soak test.", "expected": "C P U usage stayed under twelve percent during the soak test." },
+  { "id": "held-08", "text": "I need a decision on the schema_version field.", "expected": "I need a decision on the schema version field." },
+  { "id": "held-09", "text": "Finished the video-export render in 3m 12s.", "expected": "Finished the video export render in three minutes twelve seconds." },
+  { "id": "held-10", "text": "All 7 exit gates passed.", "expected": "All seven exit gates passed." },
+  { "id": "held-11", "text": "The webhook returned HTTP 429, so I backed off.", "expected": "The webhook returned H T T P four twenty nine, so I backed off.", "accept": ["The webhook returned H T T P four hundred twenty nine, so I backed off."] },
+  { "id": "held-12", "text": "Your approval is needed to run npm publish.", "expected": "Your approval is needed to run N P M publish." }
+]

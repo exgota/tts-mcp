@@ -1,0 +1,16 @@
+{
+  "substitutions": {
+    "fluidaudio": "fluid audio",
+    "kubectl": "cube control",
+    "launchd": "launch D",
+    "nginx": "engine X",
+    "t3": "T three",
+    "xcode": "X code"
+  },
+  "phonemes": {
+    "astra": "ˈæstɹə",
+    "gemini": "ʤˈɛmɪnˌI",
+    "kokoro": "kˈOkəɹO",
+    "vercel": "vəɹsˈɛl"
+  }
+}

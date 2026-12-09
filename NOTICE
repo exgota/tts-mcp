@@ -1,0 +1,27 @@
+tts-mcp
+Copyright 2026 The tts-mcp authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It builds on the following work, also under the Apache License, Version 2.0:
+
+Kokoro-82M by hexgrad
+  https://huggingface.co/hexgrad/Kokoro-82M
+  The speech model. Its weights arrive at install time inside the tts-mcp
+  model pack (https://huggingface.co/exgota/tts-mcp-models); none are stored
+  in this repository.
+
+kokoro-coreml by mattmireles
+  https://github.com/mattmireles/kokoro-coreml
+  The staged Core ML exporters, vocoders, decoder fronts, grapheme-to-phoneme
+  models and voices that Scripts/model_export/export_models.sh builds the
+  model pack from, pinned by hash. The harmonic source, folded generator,
+  English phonemizer and grapheme-to-phoneme code in
+  Sources/SpeechEngine/Vendored/ is vendored from this project.
+
+FluidAudio by FluidInference
+  https://github.com/FluidInference/FluidAudio
+  The English phonemizer and grapheme-to-phoneme model code in
+  Sources/SpeechEngine/Vendored/, by way of kokoro-coreml's port. The
+  benchmark harness also uses FluidAudio's Parakeet speech recognizer as a
+  transcription oracle; the shipped binary does not link it.
