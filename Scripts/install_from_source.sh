@@ -24,11 +24,9 @@ fail() { echo "tts-mcp: $*" >&2; exit 1; }
 [[ "$(uname -m)" == "arm64" ]] || fail "Apple Silicon (arm64) is required."
 major="$(sw_vers -productVersion | cut -d . -f 1)"
 [[ "$major" -ge 15 ]] || fail "macOS 15 or later is required (found $(sw_vers -productVersion))."
-command -v git > /dev/null || fail "git is required. Install Xcode from the App Store."
-command -v swift > /dev/null || fail "Swift is required. Install Xcode from the App Store."
-# The Command Line Tools lack the FoundationModels macro plugin the build needs.
-xcrun --find xcodebuild > /dev/null 2>&1 \
-    || fail "Xcode is required, not just the Command Line Tools. Install Xcode and run: sudo xcode-select --switch /Applications/Xcode.app"
+# /usr/bin/git and /usr/bin/swift exist on every Mac and only work once the developer tools are installed.
+xcrun --find swift > /dev/null 2>&1 && xcrun --find git > /dev/null 2>&1 \
+    || fail "The Command Line Tools are required. Run: xcode-select --install"
 
 if [[ -d "$source_directory/.git" ]]; then
     echo "Updating tts-mcp source in $source_directory..."

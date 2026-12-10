@@ -4,14 +4,15 @@ import Foundation
 /// alert, so edits apply at once. Every key is optional:
 ///
 ///     {
+///       "voice": "af_heart",
+///       "volume": 1,
 ///       "chime_only": false,
 ///       "quiet_hours": { "start": "22:00", "end": "07:30" },
-///       "summarizer": "first_sentence",
 ///       "silent_under_seconds": 5,
 ///       "summary_over_seconds": 20,
-///       "summary_timeout_seconds": 2.5,
 ///       "interrupt_on_prompt": true,
 ///       "duplicate_cooldown_seconds": 3,
+///       "announce_speaker": "on_change",
 ///       "respect_focus": true,
 ///       "microphone_guard": true,
 ///       "microphone_guard_exemptions": [],
@@ -19,12 +20,12 @@ import Foundation
 ///       "project_voices": { "tts-mcp": "am_michael", "~/Projects/site": "bf_emma" }
 ///     }
 public struct NotificationSettings: Equatable {
-    public enum Summarizer: String {
-        /// The opening sentence of the agent's final message, cleaned for speech. No model.
-        case firstSentence = "first_sentence"
-        /// Apple's on-device language model, falling back to `firstSentence` when it is
-        /// unavailable, slower than `summary_timeout_seconds` or returns something unusable.
-        case foundationModels = "foundation_models"
+    public enum SpeakerAnnouncement: String {
+        /// A finished turn names its thread or project only when another one spoke last, or after
+        /// a pause (`SpeakerName.repeatAfterSeconds`).
+        case onChange = "on_change"
+        /// Every finished turn names its thread or project.
+        case always
     }
 
     /// Local times in minutes after midnight. A start after the end spans midnight.
@@ -38,22 +39,25 @@ public struct NotificationSettings: Equatable {
         }
     }
 
+    /// The voice of every alert that names none and whose project has none. Nil for the built-in one.
+    public var voice: String?
+    /// The loudness of every alert whose client sets none, from 0 to 1. Nil for full volume.
+    public var volume: Double?
     /// Nothing is spoken: alerts that would speak play only their chime.
     public var chimeOnly = false
     /// Everything is one step quieter: speech becomes a chime and a chime becomes silence.
     public var quietHours: QuietHours?
-    public var summarizer = Summarizer.firstSentence
     /// Finished turns shorter than this are silent: the person is watching.
     public var silentUnderSeconds = 5.0
     /// Finished turns at least this long are summarized aloud; shorter ones only chime.
     public var summaryOverSeconds = 20.0
-    public var summaryTimeoutSeconds = 2.5
     /// A new prompt stops the alert that is playing and clears the waiting ones, except urgent
     /// alerts of other sessions.
     public var interruptOnPrompt = true
     /// Within this many seconds of an announcement of the same turn, another one plays only when it
     /// is louder, so a Notification that fires with a Stop is not heard twice. 0 turns it off.
     public var duplicateCooldownSeconds = 3.0
+    public var announceSpeaker = SpeakerAnnouncement.onChange
     /// While a Focus (Do Not Disturb, Work, Sleep and so on) is on, every alert is one step quieter.
     public var respectFocus = true
     /// While another app records from the microphone (a call, a dictation), nothing plays through
@@ -110,6 +114,21 @@ public struct NotificationSettings: Equatable {
             guard let flag = value as? Bool else { throw Malformed(description: "\(key) must be true or false") }
             return flag
         }
+        if let value = object["voice"], !(value is NSNull) {
+            guard let name = value as? String, !name.isEmpty else {
+                throw Malformed(description: "voice must be the name of a voice")
+            }
+            settings.voice = name
+        }
+        if let value = object["volume"], !(value is NSNull) {
+            // A JSON true would otherwise read as 1.
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  (0...1).contains(number.doubleValue)
+            else {
+                throw Malformed(description: "volume must be a number from 0 to 1")
+            }
+            settings.volume = number.doubleValue
+        }
         settings.chimeOnly = try flag("chime_only") ?? settings.chimeOnly
         settings.interruptOnPrompt = try flag("interrupt_on_prompt") ?? settings.interruptOnPrompt
         settings.respectFocus = try flag("respect_focus") ?? settings.respectFocus
@@ -126,11 +145,11 @@ public struct NotificationSettings: Equatable {
             else { throw Malformed(description: "project_voices must map project names or paths to voice names") }
             settings.projectVoices = voices
         }
-        if let value = object["summarizer"] {
-            guard let name = value as? String, let summarizer = Summarizer(rawValue: name) else {
-                throw Malformed(description: "summarizer must be first_sentence or foundation_models")
+        if let value = object["announce_speaker"] {
+            guard let name = value as? String, let announcement = SpeakerAnnouncement(rawValue: name) else {
+                throw Malformed(description: "announce_speaker must be on_change or always")
             }
-            settings.summarizer = summarizer
+            settings.announceSpeaker = announcement
         }
         if let value = object["quiet_hours"], !(value is NSNull) {
             guard let hours = value as? [String: Any], let start = minutes(hours["start"]), let end = minutes(hours["end"])
@@ -139,9 +158,61 @@ public struct NotificationSettings: Equatable {
         }
         settings.silentUnderSeconds = try number("silent_under_seconds") ?? settings.silentUnderSeconds
         settings.summaryOverSeconds = try number("summary_over_seconds") ?? settings.summaryOverSeconds
-        settings.summaryTimeoutSeconds = try number("summary_timeout_seconds") ?? settings.summaryTimeoutSeconds
         settings.duplicateCooldownSeconds = try number("duplicate_cooldown_seconds") ?? settings.duplicateCooldownSeconds
         return settings
+    }
+
+    /// Sets keys of the settings file and leaves the others as they are; a nil value removes its key.
+    /// Nothing is written unless the result is a file `parse` accepts, so a change never leaves
+    /// settings that would be ignored. The file is rewritten with sorted keys and keeps its
+    /// permissions; a symbolic link is written through; a file that cannot be read or written is
+    /// left alone. Two changes at once are made one after the other.
+    public static func update(_ changes: [String: Any?], at url: URL = defaultURL) throws {
+        let manager = FileManager.default
+        var url = url
+        if let destination = try? manager.destinationOfSymbolicLink(atPath: url.path) {
+            url = URL(fileURLWithPath: destination, relativeTo: url.deletingLastPathComponent()).standardizedFileURL
+        }
+        let folder = url.deletingLastPathComponent()
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let lock = open(folder.path, O_RDONLY)
+        if lock >= 0 { flock(lock, LOCK_EX) }
+        defer { if lock >= 0 { flock(lock, LOCK_UN); close(lock) } }
+
+        var object: [String: Any] = [:]
+        var permissions: Any = 0o644
+        if manager.fileExists(atPath: url.path) {
+            guard manager.isWritableFile(atPath: url.path), let data = manager.contents(atPath: url.path) else {
+                throw Malformed(description: "\(url.path) cannot be read and written; nothing changed")
+            }
+            guard let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw Malformed(description: "\(url.path) is not a JSON object; correct or remove it first")
+            }
+            object = existing
+            permissions = (try? manager.attributesOfItem(atPath: url.path))?[.posixPermissions] ?? permissions
+        }
+        for (key, value) in changes { object[key] = value }
+        let data = try JSONSerialization.data(
+            withJSONObject: decimals(object), options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        do {
+            _ = try parse(data)
+        } catch {
+            throw Malformed(description: "\(url.path): \(error); nothing changed")
+        }
+        try (data + Data("\n".utf8)).write(to: url, options: .atomic)
+        try? manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+    }
+
+    /// The same values with every fraction as a decimal number, so that 0.3 is written as 0.3 and
+    /// not as the nearest binary fraction, 0.29999999999999999.
+    private static func decimals(_ value: Any) -> Any {
+        if let object = value as? [String: Any] { return object.mapValues(decimals) }
+        if let list = value as? [Any] { return list.map(decimals) }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), CFNumberIsFloatType(number),
+           number.doubleValue.isFinite {
+            return NSDecimalNumber(string: "\(number.doubleValue)")
+        }
+        return value
     }
 
     private static func minutes(_ value: Any?) -> Int? {

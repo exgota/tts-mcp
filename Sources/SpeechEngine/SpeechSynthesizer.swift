@@ -134,7 +134,7 @@ public final class SpeechSynthesizer {
             let fields = component.split(separator: ":")
             guard fields.count <= 2, let name = fields.first else { return false }
             let weight = fields.count > 1 ? Float(fields[1]) ?? 0 : 1
-            return weight > 0 && names.contains(name.trimmingCharacters(in: .whitespaces))
+            return weight > 0 && weight.isFinite && names.contains(name.trimmingCharacters(in: .whitespaces))
         }
     }
 

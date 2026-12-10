@@ -2,7 +2,7 @@ import Foundation
 import SpeechEngine
 
 enum ServiceConfiguration {
-    static let version = "1.3.0"
+    static let version = "1.4.0"
     static let agentLabel = "local.tts_mcp.daemon"
     /// Alerts waiting to play. A request beyond this is refused, never silently discarded.
     static let queueLimit = 100
@@ -35,6 +35,13 @@ struct ServiceRequest: Codable {
     var volume: Float?
     /// The Claude Code session an alert belongs to, from the hooks; nil for `speak` and `say`.
     var session: String?
+    /// The thread or project a summary is from. The daemon says it before the text when the
+    /// speaker changed since the last spoken alert (`SpeakerName`).
+    var speaker: String?
+    /// Set for a finished turn's summary: what it asks of the person, empty when it asks nothing.
+    /// With it the daemon can tell the turn briefly while other threads are speaking
+    /// (`CombinedAnnouncement`).
+    var requestToPerson: String?
     /// Whether a Focus is on, as the client read it. macOS keeps the Focus state where a launchd
     /// agent may not read it ("Operation not permitted"), while the agent processes that run the
     /// clients may; `ServiceClient` fills it in.
@@ -72,6 +79,8 @@ struct AlertRecord: Codable {
     var guardReason: String?
     /// A new prompt stopped it while it played or removed it while it waited.
     var interrupted: Bool?
+    /// It was told in one line with other finished turns; this is the alert that spoke the line.
+    var combinedInto: Int?
 }
 
 struct ServiceStatus: Codable {

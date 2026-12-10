@@ -1,7 +1,7 @@
 # Architecture
 
 ```
-Claude Code hooks → tts-mcp hook ──┐
+agent hooks → tts-mcp hook ────────┐
 agent → tts-mcp mcp (stdio) ───────┴→ ~/.local/share/tts-mcp/tts.sock → tts-mcp daemon (launchd) → default output
 ```
 
@@ -11,11 +11,14 @@ current default output. Urgent alerts go ahead of waiting normal ones.
 
 Two kinds of client feed it, both short-lived and both returning at once:
 
-- **Hooks.** Each Claude Code lifecycle event starts `tts-mcp hook`, which reads the event from
-  standard input, decides in a few microseconds whether it deserves silence, the chime or one
+- **Hooks.** Each lifecycle event of Claude Code or Codex starts `tts-mcp hook`, which reads the
+  event from standard input, decides in a few microseconds whether it deserves silence, the chime or one
   spoken line, sends that to the socket and exits. A few bytes per session in
-  `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` remember when the turn began and what was last
-  announced. The daemon holds no extra memory for hooks.
+  `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` remember when the turn began, what was last
+  announced, and a line the agent left for the end of the turn. The daemon remembers one thing
+  for hooks: which session it last spoke for and when, so a finished turn's line is named only
+  when its speaker changed. It decides that as the alert starts, because an alert the silence
+  guards turned into a chime has named nobody.
 - **MCP.** Each agent's MCP client starts `tts-mcp mcp`, a stdio server with the `speak` and
   `tts_status` tools that forwards requests over the Unix socket.
 
@@ -76,8 +79,46 @@ Measured on a base M4 Mac mini (16 GB, macOS 27.0.1) with the release build.
   is rare, so the memory is not worth it.
 - **Hooks in the foreground.** Claude Code kills background (`async`) hooks when it exits, which
   loses the last announcement of a session that ends after its turn (seen with `claude -p`). So the
-  hooks run in the foreground; with the `foundation_models` summarizer the hook hands the summary
-  to a detached copy of itself and returns at once.
+  hooks run in the foreground.
+- **A line for the end of the turn.** `speak` with `when: "turn_end"` reaches the MCP server, which
+  knows neither the calling session nor whether the hooks are installed. So the server leaves a
+  marker named after the text, and the PostToolUse hook, which knows the session, takes the line
+  by removing the marker. The Stop hook speaks it in place of its own summary when the turn is
+  announced. A marker nobody took within 3 s means no hook will, and the server speaks the line.
+- **One line for a busy minute.** Over two weeks of this machine's transcripts, one finished turn
+  in four ended within 30 s of another thread's. Holding every alert back for a window to see
+  what else arrives would delay the common case, so nothing is delayed: the daemon speaks the
+  first in full and combines only what piled up while it spoke, or what arrives before it has
+  been quiet for 20 s. The hook sends the summary's request apart from its text for this.
+- **A checker apart from the writer.** `SpokenSummary` picks the sentences of a line and
+  `QuotationCheck` verifies the result. The two share no code: the check reads the message with
+  its own scanner, which marks where sentences begin and what is not read aloud (asides in
+  parentheses, code, link addresses, images, tags, web and mail addresses). A line holds when it
+  is a few stretches of the message word for word, each after the first beginning where a
+  sentence begins, with only unspoken words passed over inside a stretch. All 568 lines of the
+  replayed turns hold, in one or two stretches. This establishes that no word was added, none was
+  left out of the middle of a sentence, and no two half sentences were joined. It does not
+  establish that the sentences were the ones worth saying, that a sentence cut at a clause still
+  means the same, or that the punctuation is the message's. A line that fails is withheld and the
+  turn says what it asks of the person, or only that it finished. The agent's own `turn_end` line
+  is not checked. For what the
+  check cannot see, each line is kept for two days with its message (`SpokenLineHistory`), and one
+  the person rejects is kept for good as a case to replay against later rules.
+- **Agent programs differ only at the edge.** The hook reads plain fields that Claude Code and
+  Codex name alike (`session_id`, `cwd`, `hook_event_name`, `prompt`, `last_assistant_message`,
+  `tool_name`, `tool_input`); Claude Code adds `session_title`, `notification_type` and `error`.
+  The line and the triage read those fields and never ask which program sent them. What a
+  program does differently is named where it is used: the events it has and where its hooks file
+  is (`Scripts/install_hooks.py`, and `SetupCommand` for finding the file), the name it gives the
+  `speak` tool (`mcp__tts-mcp__speak`, or `mcp__tts_mcp__speak` in Codex), Codex's `apply_patch`,
+  and T3 Code's mark on a prompt another agent sent (`DelegatedTurn`). A program that sends other
+  field names needs its own reader; this one covers programs that follow Claude Code's hook format.
+- **A subagent is not the thread.** Codex and Claude Code run a subagent's hooks under the
+  parent's `session_id` with an `agent_id`. Those events are ignored, apart from a permission
+  request, so a subagent neither restarts the parent's turn nor silences it with its own `speak`.
+- **No hidden marker in the message.** A line for the voice inside an HTML comment is invisible
+  in T3 Code's markdown but printed by terminal clients, so the agent's line travels through the
+  tool call, which every client shows the same way.
 - **Focus from the clients.** macOS records each Focus that is on in
   `~/Library/DoNotDisturb/DB/Assertions.json`. That folder is privacy-protected: a process started
   by launchd gets "Operation not permitted", while the processes Claude Code and T3 Code start can
@@ -106,12 +147,13 @@ it, copy its manifest to `Scripts/model_manifest.sha256`, upload the folder and 
 
 | Path | Purpose |
 | --- | --- |
-| `~/.local/bin/tts-mcp` | the binary (`mcp`, `daemon`, `hook`, `say`, `status`) |
-| `~/.local/share/tts-mcp/` | models, `tts.sock`, `daemon.log` (rotates at 1 MB) |
+| `~/.local/bin/tts-mcp` | the binary (`mcp`, `daemon`, `hook`, `say`, `status`, `setup`, `history`) |
+| `~/.local/share/tts-mcp/` | models, `tts.sock`, `daemon.log` (rotates at 1 MB), and a copy of `install_hooks.py` for `tts-mcp setup` |
 | `~/.config/tts-mcp/lexicon.json` | pronunciation overrides, kept across updates and uninstall |
-| `~/.config/tts-mcp/notifications.json` | hook and guard settings (optional), kept likewise |
-| `~/.claude/settings.json` | the hook entries, from `Scripts/install_hooks.py` |
-| `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` | when each session's turn began and was last announced |
+| `~/.config/tts-mcp/notifications.json` | voice, volume, hook and guard settings (optional), kept likewise |
+| `~/.config/tts-mcp/rejected_lines/` | spoken lines you rejected, each with its message, kept likewise |
+| `~/.claude/settings.json`, `~/.codex/hooks.json` | the hook entries, from `Scripts/install_hooks.py` |
+| `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` | when each session's turn began and was last announced, and two days of spoken lines with their messages |
 | `~/Library/LaunchAgents/local.tts_mcp.daemon.plist` | `launchd` user agent, restarts 1 s after a crash |
 | `~/Library/Caches/tts-mcp/` | the programs Core ML compiles for this Mac |
 | `~/.local/src/tts-mcp/` | source checkout, when installed with `install_from_source.sh` |
@@ -127,4 +169,12 @@ chip. Later starts take 1 to 2 s.
   seen in `Assertions.json`.
 - A Bluetooth speaker cannot be told apart from headphones.
 - Text is cut at 1,200 characters. This is for notifications, not audiobooks.
-- English only. Apple Silicon only: macOS 15 or later to run, Xcode 26 or later to build.
+- The Codex hooks follow Codex's documented format (0.174) and were exercised with events of that
+  shape, not yet by a Codex session. Codex runs a hook only after it is approved with `/hooks`,
+  does not pass T3 Code's thread name to it (a delegate is known by its prompt alone), reports a
+  permission request before its automatic reviewer answers, and reads `hooks.json` from
+  `CODEX_HOME`, which a managed account sets to its own folder.
+- One setting that cannot be read makes the whole settings file ignored, so the voice and the
+  volume return to the defaults until it is corrected; `tts-mcp setup` names the problem.
+- English only. Apple Silicon only: macOS 15 or later to run, Swift 6.2 or later (the Command Line
+  Tools or Xcode 26) to build.

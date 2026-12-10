@@ -8,10 +8,18 @@ let usage = """
       tts-mcp daemon    run the speech service (normally started by launchd)
       tts-mcp say [--urgent] [--voice NAME] [--speed N] [--output FILE.wav] TEXT
       tts-mcp status    print the service state
+      tts-mcp setup [--voice NAME] [--volume N]
+                        choose the voice and the volume (0 to 1) by ear and connect the
+                        agents on this Mac; with a value, set it without asking
+      tts-mcp history [COUNT] | --reject [NAME] [--because TEXT] | --replay
+                        the lines finished turns sent to be spoken, newest first;
+                        --reject keeps one (the latest, or by the name the list
+                        shows) as wrong with its message, --replay shows what the
+                        rules say for the rejected ones today
       tts-mcp hook [--dry-run]
-                        announce one Claude Code hook event read from standard input
-                        (see Scripts/install_hooks.py); --dry-run prints the decision
-                        and plays nothing (the turn ledger is still kept)
+                        announce one hook event of Claude Code or Codex read from
+                        standard input (see Scripts/install_hooks.py); --dry-run prints
+                        the decision and plays nothing (the turn ledger is still kept)
 
     """
 
@@ -68,6 +76,10 @@ do {
         try say(Array(arguments.dropFirst()))
     case "hook":
         HookCommand.run(Array(arguments.dropFirst()))
+    case "setup":
+        SetupCommand.run(Array(arguments.dropFirst()))
+    case "history":
+        HistoryCommand.run(Array(arguments.dropFirst()))
     case "status":
         let reply = try ServiceClient.send(ServiceRequest(command: .status))
         let encoder = JSONEncoder()

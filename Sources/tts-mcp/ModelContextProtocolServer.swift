@@ -9,7 +9,12 @@ struct ModelContextProtocolServer {
     private static let instructions =
         "Spoken notifications on this Mac. Call speak for short updates the person wants to hear "
         + "away from the screen: a finished task, a failure, or a blocking question. "
-        + "Lead with the project or task name (\"In billing API, tests passed.\") so parallel agents are easy to tell apart."
+        + "Lead with the project or task name (\"In billing API, tests passed.\") so parallel agents are easy to tell apart. "
+        + "For the result of a long turn, pass when \"turn_end\" instead and leave the name out."
+
+    /// How long a PostToolUse hook has to take a line left for the end of the turn. The hook runs
+    /// within milliseconds of the tool's result; with no hook installed nobody takes it.
+    private static let noteClaimSeconds = 3.0
 
     private static let tools: [[String: Any]] = [
         [
@@ -34,12 +39,19 @@ struct ModelContextProtocolServer {
                     ],
                     "voice": [
                         "type": "string",
-                        "description": "Optional. Default: the project's voice from the person's settings, else af_heart. "
+                        "description": "Optional. Default: the project's voice from the person's settings, else their chosen voice. "
                             + "A blend is written like af_heart:0.6+af_bella:0.4.",
                     ],
                     "speed": [
                         "type": "number", "minimum": 0.5, "maximum": 2.0,
                         "description": "Optional speaking rate. Default 1.05.",
+                    ],
+                    "when": [
+                        "type": "string", "enum": ["now", "turn_end"], "default": "now",
+                        "description": "now speaks at once. turn_end leaves the line for when this turn ends: it is "
+                            + "spoken in place of the automatic summary, and only if the turn ran long enough to be "
+                            + "announced, so a short turn stays quiet. Use turn_end for the result of the turn, in "
+                            + "one or two short sentences without the project name, which is added when needed.",
                     ],
                 ],
                 "required": ["text"],
@@ -118,6 +130,14 @@ struct ModelContextProtocolServer {
                     }
                     request.priority = value
                 }
+                switch arguments["when"] as? String ?? "now" {
+                case "now":
+                    break
+                case "turn_end":
+                    return leaveForTurnEnd(text, otherwise: request)
+                default:
+                    return ("when must be now or turn_end", true)
+                }
                 let reply = try ServiceClient.send(request)
                 guard reply.ok, let ahead = reply.ahead else { return (reply.error ?? "refused", true) }
                 return (ahead == 0 ? "Speaking now." : "Queued behind \(ahead) alert\(ahead == 1 ? "" : "s").", false)
@@ -134,6 +154,20 @@ struct ModelContextProtocolServer {
         } catch {
             return ("speech service unavailable: \(error.localizedDescription)", true)
         }
+    }
+
+    /// Leaves `text` for the Stop hook, which decides whether the turn is announced. This server
+    /// cannot tell which session called it or whether the hooks are installed, so the PostToolUse
+    /// hook takes the line by removing a marker. If the marker is still there after
+    /// `noteClaimSeconds`, no hook will speak the line and it is spoken now.
+    private func leaveForTurnEnd(_ text: String, otherwise request: ServiceRequest) -> (text: String, failed: Bool) {
+        guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return ("text has nothing to say", true) }
+        let ledger = TurnLedger()
+        ledger.recordPendingNote(text, at: Date())
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.noteClaimSeconds) {
+            if ledger.claimPendingNote(text) { _ = try? ServiceClient.send(request) }
+        }
+        return ("Noted. It is spoken when this turn ends, if the turn ran long enough to be announced.", false)
     }
 
     private func send(_ message: [String: Any]) {

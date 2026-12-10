@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -15,8 +16,12 @@ public struct TurnLedger {
         case approval
         /// Written with the turn when its prompt is a session command; holds the command.
         case command
+        /// Written with the turn when another agent asked for it (see `DelegatedTurn`).
+        case delegated
         /// Written whenever an event is announced; holds how loudly and the event, as "speech Stop".
         case announced
+        /// Written when the agent leaves a line for the end of the turn; holds the line.
+        case note
     }
 
     static let lockName = "ledger.lock"
@@ -66,6 +71,26 @@ public struct TurnLedger {
         return (Date(timeIntervalSince1970: seconds), lines.count > 1 ? lines[1] : nil)
     }
 
+    // A line for the end of the turn passes from the MCP server, which does not know its session, to
+    // the PostToolUse hook, which does. The server leaves a marker; the hook that removes it owns the
+    // line, and a marker nobody removes tells the server that no hook will speak it.
+
+    private func pendingNoteURL(_ text: String) -> URL {
+        let digest = SHA256.hash(data: Data(text.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(digest).pending-note")
+    }
+
+    public func recordPendingNote(_ text: String, at date: Date) {
+        try? FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? Data(String(date.timeIntervalSince1970).utf8).write(to: pendingNoteURL(text), options: .atomic)
+    }
+
+    /// True for the one caller that removes the marker.
+    public func claimPendingNote(_ text: String) -> Bool {
+        unlink(pendingNoteURL(text).path) == 0
+    }
+
     public func remove(_ entry: Entry, session: String) {
         try? FileManager.default.removeItem(at: url(entry, session: session))
     }
@@ -91,6 +116,20 @@ public struct TurnLedger {
             if descriptor >= 0 { close(descriptor) }
         }
         return try body()
+    }
+
+    /// The titles of the other sessions the person prompted since `date`. A session whose last
+    /// turn was for another agent is left out: it does not speak (see `DelegatedTurn`).
+    public func titlesOfSessions(promptedSince date: Date, except session: String) -> [String] {
+        let own = url(.turn, session: session).lastPathComponent
+        let suffix = ".\(Entry.turn.rawValue)"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.filter { $0.hasSuffix(suffix) && $0 != own }.compactMap { name in
+            let other = String(name.dropLast(suffix.count))
+            guard let turn = read(.turn, session: other), turn.date >= date, let title = turn.title else { return nil }
+            if let delegated = read(.delegated, session: other), delegated.date >= turn.date { return nil }
+            return title
+        }
     }
 
     public func removeEntries(olderThan age: TimeInterval, now: Date) {

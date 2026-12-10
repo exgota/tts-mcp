@@ -3,7 +3,8 @@ import Darwin
 import Foundation
 import SpeechEngine
 
-/// `tts-mcp hook`: one Claude Code hook event on standard input, announced through the daemon.
+/// `tts-mcp hook`: one hook event of Claude Code or Codex on standard input, announced through the
+/// daemon.
 /// Triage is deterministic and runs in this short-lived process, so it costs the daemon nothing.
 /// A prompt (`UserPromptSubmit`) also stops the alert that is playing, when a daemon is running.
 /// Prints nothing and exits 0 whatever happens, so it never blocks or alters the agent.
@@ -11,9 +12,7 @@ import SpeechEngine
 /// the turn ledger, so a sequence of dry runs behaves like a session.
 ///
 /// Hooks run in the foreground, because Claude Code kills background hooks when it exits, which
-/// would lose the last announcement of a session. The whole hook takes about 30 ms. A summary from
-/// the language model takes most of a second, so that one continues in a detached copy of this
-/// process (`--detached`, in its own session) and the hook returns at once.
+/// would lose the last announcement of a session. The whole hook takes about 30 ms.
 enum HookCommand {
     /// The Notification hook fires about six seconds after a PermissionRequest that was not answered.
     /// The first such repeat is silenced; a later prompt (a network request, say) is announced.
@@ -22,7 +21,6 @@ enum HookCommand {
 
     static func run(_ arguments: [String]) -> Never {
         let dryRun = arguments.contains("--dry-run")
-        let detached = arguments.contains("--detached")
         let input = FileHandle.standardInput.readDataToEndOfFile()
         guard let event = HookEvent(json: input) else {
             if dryRun { report(["error": "not a hook event"]) }
@@ -32,6 +30,11 @@ enum HookCommand {
         let ledger = TurnLedger()
         let session = event.sessionIdentifier
         var fields: [String: Any] = ["event": event.name]
+        // A subagent's prompt, tool call or end is its parent's business. Only its request for an
+        // approval reaches the person.
+        if event.isSubagent, event.name != "PermissionRequest", event.name != "Notification" {
+            finish(dryRun, fields.merging(["ignored": "a subagent's event"]) { $1 })
+        }
 
         switch event.name {
         case "UserPromptSubmit":
@@ -42,13 +45,27 @@ enum HookCommand {
                 ledger.record(.command, session: session, at: now, title: command)
                 fields["command"] = command
             }
+            let delegated = DelegatedTurn.isDelegated(
+                prompt: event.prompt, thread: ProcessInfo.processInfo.environment["T3CODE_THREAD_ID"])
+            if delegated {
+                ledger.record(.delegated, session: session, at: now)
+                fields["delegated"] = true
+            }
             ledger.removeEntries(olderThan: ledgerRetention, now: now)
             fields["recorded"] = "turn start"
-            if loadSettings(&fields).interruptOnPrompt {
+            // Another agent's prompt does not mean the person is back at the keyboard.
+            if !delegated, loadSettings(&fields).interruptOnPrompt {
                 fields["interrupt"] = dryRun ? "not sent in a dry run" : interrupt(session: session)
             }
             finish(dryRun, fields)
         case "PostToolUse":
+            if event.toolFailed { finish(dryRun, fields.merging(["ignored": "the speak call failed"]) { $1 }) }
+            // A line for the end of the turn is this hook's to keep once it removes the server's
+            // marker. Without the marker the server spoke the line itself. A dry run has no server.
+            if let note = event.turnEndNote, dryRun || ledger.claimPendingNote(note) {
+                ledger.record(.note, session: session, at: now, title: note)
+                finish(dryRun, fields.merging(["recorded": "note for the end of the turn"]) { $1 })
+            }
             ledger.record(.spoke, session: session, at: now)
             finish(dryRun, fields.merging(["recorded": "speak call"]) { $1 })
         default:
@@ -58,7 +75,7 @@ enum HookCommand {
         let settings = loadSettings(&fields)
         var triageNanoseconds: UInt64 = 0
         // Under the ledger's lock, so a Notification and a Stop that fire together see each other.
-        let (turn, facts, plan) = ledger.exclusively { () -> ((date: Date, title: String?)?, TurnFacts, NotificationPlan) in
+        let (turn, note, facts, plan) = ledger.exclusively { () -> ((date: Date, title: String?)?, String?, TurnFacts, NotificationPlan) in
             let turn = ledger.read(.turn, session: session)
             func sinceTurn(_ entry: TurnLedger.Entry) -> (date: Date, title: String?)? {
                 guard let value = ledger.read(entry, session: session), let turn, value.date >= turn.date else { return nil }
@@ -66,8 +83,7 @@ enum HookCommand {
             }
             let spoke = ledger.read(.spoke, session: session)
             let approval = ledger.read(.approval, session: session)
-            // The detached copy repeats a decision its parent already made and recorded.
-            let previous = detached ? nil : sinceTurn(.announced).flatMap { entry -> TurnFacts.Announcement? in
+            let previous = sinceTurn(.announced).flatMap { entry -> TurnFacts.Announcement? in
                 let parts = (entry.title ?? "").split(separator: " ", maxSplits: 1).map(String.init)
                 guard parts.count == 2, let loudness = Loudness(name: parts[0]) else { return nil }
                 return TurnFacts.Announcement(seconds: now.timeIntervalSince(entry.date), loudness: loudness, event: parts[1])
@@ -76,40 +92,51 @@ enum HookCommand {
                 turnSeconds: turn.map { now.timeIntervalSince($0.date) },
                 spokeDuringTurn: spoke.map { spoken in turn.map { spoken.date >= $0.date } ?? false } ?? false,
                 approvalAnnouncedRecently: approval.map { now.timeIntervalSince($0.date) < approvalRepeatWindow } ?? false,
-                sessionCommand: sinceTurn(.command)?.title, previousAnnouncement: previous)
+                sessionCommand: sinceTurn(.command)?.title, delegated: sinceTurn(.delegated) != nil,
+                previousAnnouncement: previous)
             let triageBegan = DispatchTime.now().uptimeNanoseconds
             let plan = NotificationTriage.plan(for: event, facts: facts, settings: settings, now: now)
             triageNanoseconds = DispatchTime.now().uptimeNanoseconds - triageBegan
-            if !detached, plan.loudness > .silent {
+            if plan.loudness > .silent {
                 if event.name == "PermissionRequest" { ledger.record(.approval, session: session, at: now) }
                 ledger.record(.announced, session: session, at: now, title: "\(plan.loudness) \(event.name)")
             } else if event.name == "Notification", facts.approvalAnnouncedRecently, plan.loudness == .silent {
                 ledger.remove(.approval, session: session)
             }
-            return (turn, facts, plan)
+            return (turn, sinceTurn(.note)?.title, facts, plan)
         }
         fields["triage_microseconds"] = tenths(Double(triageNanoseconds) / 1000)
 
-        if plan.loudness == .speech, plan.message == .completion, settings.summarizer == .foundationModels,
-           !dryRun, !detached, continueDetached(input) {
-            exit(0)
-        }
-
         var text: String?
         var voice: String?
+        // Set for a summary, which the daemon names only when its speaker is news, and tells briefly
+        // while other threads are speaking.
+        var speaker: String?
+        var requestToPerson: String?
+        var spoken: SpokenLineHistory.Entry?
         if plan.loudness == .speech {
-            var project = ProjectName.of(directory: event.workingDirectory)
-            if let title = turn?.title, title.split(separator: " ").count <= 6 {
-                project = project.map { "\($0), \(title)" } ?? title
-            }
+            let name = SpeakerName.of(
+                project: ProjectName.of(directory: event.workingDirectory), title: turn?.title,
+                otherTitles: ledger.titlesOfSessions(
+                    promptedSince: now.addingTimeInterval(-SpeakerName.activeSeconds), except: session))
             var summary: String?
             if plan.message == .completion {
-                let result = TurnSummary.make(from: event.lastAssistantMessage, settings: settings)
+                let result = TurnSummary.make(from: event.lastAssistantMessage, note: note)
                 summary = result.line
-                fields["summarizer"] = result.source
+                fields["line_source"] = result.source
                 fields["summary_milliseconds"] = tenths(result.milliseconds)
+                if let stretches = result.stretches { fields["stretches"] = stretches }
+                if let withheld = result.withheld { fields["withheld"] = withheld }
+                if !result.line.isEmpty { speaker = name }
+                requestToPerson = result.request
+                if !result.line.isEmpty || result.withheld != nil {
+                    spoken = SpokenLineHistory.Entry(
+                        date: now.timeIntervalSince1970, session: session, speaker: name, source: result.source,
+                        line: result.line, withheld: result.withheld, stretches: result.stretches,
+                        message: result.source == "agent_note" ? "" : event.lastAssistantMessage ?? "")
+                }
             }
-            text = NotificationText.compose(plan.message, project: project, summary: summary)
+            text = NotificationText.compose(plan.message, speaker: name, summary: summary)
             let resolved = ProjectVoice.resolve(settings, directory: event.workingDirectory)
             voice = resolved.voice
             if let problem = resolved.problem {
@@ -123,6 +150,8 @@ enum HookCommand {
         fields["reason"] = plan.reason
         if let seconds = facts.turnSeconds { fields["turn_seconds"] = tenths(seconds) }
         if let text { fields["text"] = text }
+        if let speaker { fields["speaker"] = speaker }
+        if let requestToPerson { fields["request"] = requestToPerson }
         if let voice { fields["voice"] = voice }
         if dryRun { finish(true, fields) }
 
@@ -134,18 +163,18 @@ enum HookCommand {
             request = ServiceRequest(command: .chime)
         case .speech:
             request = ServiceRequest(command: .speak, text: text, voice: voice)
+            request.speaker = speaker
+            request.requestToPerson = requestToPerson
         }
         request.priority = plan.urgent ? .urgent : .normal
         request.volume = ProcessInfo.processInfo.environment["TTS_MCP_VOLUME"].flatMap(Float.init)
         request.session = session
-        // The detached summary took about a second; a prompt in that time makes it stale.
-        if detached, let latest = ledger.read(.turn, session: session), latest.date > (turn?.date ?? .distantPast) {
-            exit(0)
-        }
         do {
             // The hook runs in the foreground, so a stopped daemon may delay the agent only briefly.
             let reply = try ServiceClient.send(request, patience: 1)
             if !reply.ok { FileHandle.standardError.write(Data("tts-mcp hook: \(reply.error ?? "refused")\n".utf8)) }
+            // Only a line the daemon took is one that could be heard.
+            if reply.ok, let spoken { SpokenLineHistory().record(spoken) }
         } catch {
             FileHandle.standardError.write(Data("tts-mcp hook: \(error.localizedDescription)\n".utf8))
         }
@@ -172,42 +201,6 @@ enum HookCommand {
             return "stopped \(reply.stopped ?? 0)"
         } catch {
             return error.localizedDescription
-        }
-    }
-
-    /// Starts `tts-mcp hook --detached` in a new session with the same event on its standard input.
-    private static func continueDetached(_ input: Data) -> Bool {
-        guard let executable = Bundle.main.executablePath else { return false }
-        var descriptors: [Int32] = [0, 0]
-        guard pipe(&descriptors) == 0 else { return false }
-        var attributes: posix_spawnattr_t?
-        posix_spawnattr_init(&attributes)
-        defer { posix_spawnattr_destroy(&attributes) }
-        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID))
-        var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_adddup2(&actions, descriptors[0], 0)
-        if descriptors[0] != 0 { posix_spawn_file_actions_addclose(&actions, descriptors[0]) }
-        posix_spawn_file_actions_addclose(&actions, descriptors[1])
-        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
-        let arguments = [executable, "hook", "--detached"].map { strdup($0) } + [nil]
-        defer { arguments.forEach { free($0) } }
-        var child: pid_t = 0
-        let status = posix_spawn(&child, executable, &actions, &attributes, arguments, environ)
-        close(descriptors[0])
-        defer { close(descriptors[1]) }
-        guard status == 0 else { return false }
-        signal(SIGPIPE, SIG_IGN)
-        return input.withUnsafeBytes { buffer in
-            var offset = 0
-            while offset < buffer.count {
-                let written = write(descriptors[1], buffer.baseAddress! + offset, buffer.count - offset)
-                guard written > 0 else { return false }
-                offset += written
-            }
-            return true
         }
     }
 

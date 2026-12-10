@@ -3,7 +3,8 @@
 # models are downloaded only when Scripts/model_manifest.sha256 changes.
 #
 # usage: Scripts/install_service.sh [--hooks]
-#   --hooks   also add the Claude Code lifecycle hooks to ~/.claude/settings.json (install_hooks.py)
+#   --hooks   also add the lifecycle hooks to Claude Code and Codex, whichever is installed
+#             (install_hooks.py)
 #
 # Environment:
 #   TTS_MCP_MODEL_REPOSITORY    Hugging Face repository with the model pack (default below)
@@ -78,6 +79,8 @@ else
 fi
 
 [[ -f "$config_directory/lexicon.json" ]] || cp "$project_directory/Resources/lexicon.json" "$config_directory/"
+# `tts-mcp setup` connects an agent with this copy, since the source folder may be gone by then.
+install -m 644 "$project_directory/Scripts/install_hooks.py" "$data_directory/install_hooks.py"
 
 echo "[3/4] Installing binary and launchd user agent..."
 
@@ -129,7 +132,22 @@ fi
 echo "tts-mcp is ready."
 
 if [[ "$install_hooks" == true ]]; then
-    echo "Adding the Claude Code hooks to ~/.claude/settings.json..."
-    /usr/bin/python3 -I "$project_directory/Scripts/install_hooks.py"
+    # Only for an agent that is installed, and a file one installer cannot edit does not stop the other.
+    found=false
+    if [[ -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ]]; then
+        found=true
+        echo "Adding the Claude Code hooks..."
+        /usr/bin/python3 -I "$project_directory/Scripts/install_hooks.py" --agent claude \
+            || echo "The Claude Code hooks were not added; see the message above." >&2
+    fi
+    if [[ -d "${CODEX_HOME:-$HOME/.codex}" ]]; then
+        found=true
+        echo "Adding the Codex hooks..."
+        /usr/bin/python3 -I "$project_directory/Scripts/install_hooks.py" --agent codex \
+            && echo "Codex runs a hook only after you approve it: open Codex and type /hooks." \
+            || echo "The Codex hooks were not added; see the message above." >&2
+    fi
+    [[ "$found" == true ]] || echo "Neither Claude Code nor Codex was found. Run $binary_path setup once one is installed."
 fi
 echo "Try it: $binary_path say \"The build passed.\""
+echo "Choose the voice and the volume: $binary_path setup"

@@ -26,6 +26,10 @@ struct Alert {
     var volume: Float
     /// The Focus state the client reported, if it could read it.
     var focusActive: Bool?
+    /// The name to say before the text when the speaker is news.
+    var speaker: String?
+    /// Set for a finished turn's summary: what it asks of the person.
+    var requestToPerson: String?
     let cancellation = PlaybackCancellation()
 }
 
@@ -43,7 +47,8 @@ final class AlertQueue {
 
     /// Returns the identifier and the number of alerts ahead, or nil when the queue is full.
     func add(
-        request: SpeechRequest, volume: Float, session: String?, focusActive: Bool?
+        request: SpeechRequest, volume: Float, session: String?, focusActive: Bool?, speaker: String? = nil,
+        requestToPerson: String? = nil
     ) -> (identifier: Int, ahead: Int)? {
         condition.lock()
         defer { condition.unlock() }
@@ -58,7 +63,11 @@ final class AlertQueue {
         if request.priority == .urgent {
             position = waiting.firstIndex { $0.request.priority == .normal } ?? waiting.endIndex
         }
-        waiting.insert(Alert(record: record, request: request, volume: volume, focusActive: focusActive), at: position)
+        waiting.insert(
+            Alert(
+                record: record, request: request, volume: volume, focusActive: focusActive, speaker: speaker,
+                requestToPerson: requestToPerson),
+            at: position)
         condition.signal()
         return (record.identifier, position + (current == nil ? 0 : 1))
     }
@@ -71,6 +80,26 @@ final class AlertQueue {
         let alert = waiting.removeFirst()
         current = alert
         return alert
+    }
+
+    /// Removes the finished turns' summaries that are waiting, to be told in one line with the one
+    /// being spoken. Each is recorded as done under that alert.
+    func takeWaitingSummaries(combinedInto identifier: Int) -> [Alert] {
+        condition.lock()
+        defer { condition.unlock() }
+        let isSummary = { (alert: Alert) in alert.requestToPerson != nil && alert.request.priority == .normal }
+        let summaries = waiting.filter(isSummary)
+        waiting.removeAll(where: isSummary)
+        let now = Date().timeIntervalSince1970
+        for alert in summaries {
+            var record = alert.record
+            record.combinedInto = identifier
+            record.startedAt = now
+            record.finishedAt = now
+            completed += 1
+            remember(record)
+        }
+        return summaries
     }
 
     /// A new prompt in `promptSession`: removes the waiting alerts it makes obsolete and asks the one

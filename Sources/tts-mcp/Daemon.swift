@@ -109,16 +109,18 @@ final class Daemon {
             }
             let state = currentState()
             guard !state.hasPrefix("failed") else { return ServiceReply(ok: false, error: state) }
+            let settings = NotificationSettings.load().settings
             let speech = SpeechRequest(
-                text: String(text.prefix(SpeechSynthesizer.characterLimit)), voice: request.voice,
-                speed: request.speed, priority: request.priority ?? .normal)
+                text: String(text.prefix(SpeechSynthesizer.characterLimit)),
+                voice: request.voice ?? preferredVoice(settings), speed: request.speed,
+                priority: request.priority ?? .normal)
             guard SpeechSynthesizer.isValid(voice: speech.voice, among: voiceNames) else {
                 return ServiceReply(
                     ok: false, error: "unknown voice '\(speech.voice)'; installed: \(voiceNames.joined(separator: ", "))")
             }
             guard let queued = queue.add(
-                request: speech, volume: min(1, max(0, request.volume ?? 1)), session: request.session,
-                focusActive: request.focusActive)
+                request: speech, volume: volume(request, settings), session: request.session,
+                focusActive: request.focusActive, speaker: request.speaker, requestToPerson: request.requestToPerson)
             else {
                 return ServiceReply(ok: false, error: "queue is full (\(ServiceConfiguration.queueLimit) alerts)")
             }
@@ -128,7 +130,8 @@ final class Daemon {
             guard !state.hasPrefix("failed") else { return ServiceReply(ok: false, error: state) }
             let chime = SpeechRequest(text: "", priority: request.priority ?? .normal)
             guard let queued = queue.add(
-                request: chime, volume: min(1, max(0, request.volume ?? 1)), session: request.session,
+                request: chime, volume: volume(request, NotificationSettings.load().settings),
+                session: request.session,
                 focusActive: request.focusActive)
             else {
                 return ServiceReply(ok: false, error: "queue is full (\(ServiceConfiguration.queueLimit) alerts)")
@@ -140,6 +143,27 @@ final class Daemon {
             return ServiceReply(ok: true, stopped: stopped)
         }
     }
+
+    /// The client's volume, else the one in the settings, else full.
+    private func volume(_ request: ServiceRequest, _ settings: NotificationSettings) -> Float {
+        min(1, max(0, request.volume ?? settings.volume.map(Float.init) ?? 1))
+    }
+
+    /// The voice in the settings when it is installed; a voice that is not gives the built-in one,
+    /// so a mistake in the file never silences an alert.
+    private func preferredVoice(_ settings: NotificationSettings) -> String? {
+        guard let voice = settings.voice else { return nil }
+        if SpeechSynthesizer.isValid(voice: voice, among: voiceNames) { return voice }
+        stateLock.lock()
+        let news = reportedVoiceProblem != voice
+        reportedVoiceProblem = voice
+        stateLock.unlock()
+        if news { log("settings voice '\(voice)' is not installed; using \(SpeechSynthesizer.defaultVoice)") }
+        return nil
+    }
+
+    /// The uninstalled settings voice that was logged last, so each mistake is logged once.
+    private var reportedVoiceProblem: String?
 
     private func status(reportedFocus: Bool?) -> ServiceStatus {
         let snapshot = queue.snapshot()
@@ -158,6 +182,8 @@ final class Daemon {
     private func speakAlerts() {
         let synthesizer = loadSynthesizer()
         ListeningProbe.warmUp()
+        // The last alert whose words were played to the end; only this thread reads and writes it.
+        var lastSpoken: SpeakerName.Spoken?
         while true {
             var alert = queue.take()
             let cancellation = alert.cancellation
@@ -169,7 +195,8 @@ final class Daemon {
                     request.chime = false
                     let chime = SpeechSynthesizer.chime(request.priority)
                     alert.record.outputDevice = AudioOutput.defaultDeviceName()
-                    let decision = silenceGuards(request.text.isEmpty ? .chime : .speech, reportedFocus: alert.focusActive)
+                    let (decision, settings) = silenceGuards(
+                        request.text.isEmpty ? .chime : .speech, reportedFocus: alert.focusActive)
                     alert.record.loudness = decision.loudness.description
                     alert.record.guardReason = decision.reason
                     if decision.loudness == .silent { return }
@@ -180,6 +207,23 @@ final class Daemon {
                         alert.record.playbackAttempts = playback.attempts
                         alert.record.startedAt = playback.began.timeIntervalSince1970
                         return
+                    }
+                    // The session the words are from; nil once they are from several.
+                    var speakingSession = alert.record.session
+                    if let asked = alert.requestToPerson, request.priority == .normal,
+                       CombinedAnnouncement.applies(to: alert.record.session, after: lastSpoken, now: Date()) {
+                        // Another thread has just spoken: this turn, and those waiting with it, in one line.
+                        let others = queue.takeWaitingSummaries(combinedInto: alert.record.identifier)
+                        let items = ([alert] + others).map {
+                            CombinedAnnouncement.Item(name: $0.speaker, request: $0.requestToPerson ?? asked)
+                        }
+                        request.text = CombinedAnnouncement.line(for: items)
+                        if !others.isEmpty { speakingSession = nil }
+                        alert.record.characters = request.text.count
+                    } else if let speaker = alert.speaker, SpeakerName.isSaid(
+                        for: alert.record.session, after: lastSpoken, now: Date(), setting: settings.announceSpeaker) {
+                        request.text = "\(speaker): \(request.text)"
+                        alert.record.characters = request.text.count
                     }
                     alert.record.startedAt = Date().timeIntervalSince1970
                     let playback = try AudioOutput.play(chime: chime, volume: alert.volume, log: log, stop: stop) {
@@ -192,6 +236,7 @@ final class Daemon {
                     }
                     alert.record.playbackAttempts = playback.attempts
                     alert.record.startedAt = playback.began.timeIntervalSince1970
+                    lastSpoken = SpeakerName.Spoken(session: speakingSession, date: Date())
                 } catch is AudioOutput.Interrupted {
                     alert.record.interrupted = true
                 } catch {
@@ -207,14 +252,16 @@ final class Daemon {
     private var reportedSettingsProblem: String?
 
     /// The settings file is read for every alert, so edits apply at once; a problem is logged once.
-    private func silenceGuards(_ requested: Loudness, reportedFocus: Bool?) -> SilenceGuards.Decision {
+    private func silenceGuards(
+        _ requested: Loudness, reportedFocus: Bool?
+    ) -> (decision: SilenceGuards.Decision, settings: NotificationSettings) {
         let (settings, problem) = NotificationSettings.load()
         if problem != reportedSettingsProblem {
             if let problem { log("settings ignored, \(problem)") }
             reportedSettingsProblem = problem
         }
         let context = ListeningProbe.context(for: settings, reportedFocus: reportedFocus)
-        return SilenceGuards.apply(requested, settings: settings, context: context)
+        return (SilenceGuards.apply(requested, settings: settings, context: context), settings)
     }
 
     private func loadSynthesizer() -> SpeechSynthesizer {

@@ -61,6 +61,8 @@ public struct TurnFacts: Equatable {
     public var approvalAnnouncedRecently: Bool
     /// The turn's prompt was a session command such as `/compact` (see `SessionCommand`).
     public var sessionCommand: String?
+    /// Another agent asked for the turn and takes its result (see `DelegatedTurn`).
+    public var delegated: Bool
     /// The last announcement of this turn.
     public var previousAnnouncement: Announcement?
 
@@ -78,12 +80,13 @@ public struct TurnFacts: Equatable {
 
     public init(
         turnSeconds: Double?, spokeDuringTurn: Bool = false, approvalAnnouncedRecently: Bool = false,
-        sessionCommand: String? = nil, previousAnnouncement: Announcement? = nil
+        sessionCommand: String? = nil, delegated: Bool = false, previousAnnouncement: Announcement? = nil
     ) {
         self.turnSeconds = turnSeconds
         self.spokeDuringTurn = spokeDuringTurn
         self.approvalAnnouncedRecently = approvalAnnouncedRecently
         self.sessionCommand = sessionCommand
+        self.delegated = delegated
         self.previousAnnouncement = previousAnnouncement
     }
 }
@@ -141,6 +144,9 @@ public enum NotificationTriage {
                 }
                 return NotificationPlan(.speech, urgent: true, message: .approval(tool: nil), reason: "approval request")
             case let type where inputNotifications.contains(type):
+                if facts.delegated {
+                    return NotificationPlan(.silent, reason: "turn for another agent")
+                }
                 return NotificationPlan(.speech, urgent: true, message: .input, reason: "waiting for input")
             default:
                 return NotificationPlan(.silent, reason: "notification \(event.notificationType ?? "without a type")")
@@ -150,6 +156,10 @@ public enum NotificationTriage {
         case "Stop":
             if let command = facts.sessionCommand {
                 return NotificationPlan(.silent, reason: "after /\(command)")
+            }
+            // An approval or a failure still needs the person; a result goes to the other agent.
+            if facts.delegated {
+                return NotificationPlan(.silent, reason: "turn for another agent")
             }
             if event.pendingWork > 0 {
                 return NotificationPlan(.silent, reason: "paused for background work")
@@ -176,8 +186,11 @@ public enum NotificationTriage {
 
 /// The words of an announcement. The daemon's normalizer turns names and numbers into speech.
 public enum NotificationText {
-    public static func compose(_ message: NotificationPlan.Message, project: String?, summary: String?) -> String? {
-        let subject = project ?? "Claude"
+    /// A summary is returned as it is: the daemon says the speaker's name before it when that is
+    /// news (`SpeakerName`). Every other announcement needs the name as its subject.
+    public static func compose(_ message: NotificationPlan.Message, speaker: String?, summary: String?) -> String? {
+        // Which agent program sent the event is not known here, and does not need to be.
+        let subject = speaker ?? "An agent"
         switch message {
         case .none:
             return nil
@@ -190,14 +203,14 @@ public enum NotificationText {
             return "\(subject) stopped on \(failure(error))."
         case .completion:
             guard let summary, !summary.isEmpty else { return "\(subject) finished." }
-            return project.map { "\($0): \(summary)" } ?? summary
+            return summary
         }
     }
 
     static func action(_ tool: String) -> String {
         switch tool {
         case "Bash", "PowerShell", "Monitor": return "run a command"
-        case "Edit", "Write", "MultiEdit", "NotebookEdit": return "edit a file"
+        case "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch": return "edit a file"
         case "Read": return "read a file"
         case "WebFetch": return "open a web page"
         case "WebSearch": return "search the web"
