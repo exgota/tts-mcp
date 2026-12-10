@@ -16,18 +16,52 @@ import Testing
         #expect(decision == SilenceGuards.Decision(loudness: .speech, reason: nil))
     }
 
-    @Test func microphoneSilencesSpeakersAndLeavesHeadphonesTheChime() {
-        let call = ["us.zoom.xos"]
-        #expect(decide(.speech, ListeningContext(microphoneUsers: call, headphones: false)).loudness == .silent)
-        #expect(decide(.chime, ListeningContext(microphoneUsers: call, headphones: nil)).loudness == .silent)
-        let headphones = decide(.speech, ListeningContext(microphoneUsers: call, headphones: true))
-        #expect(headphones.loudness == .chime)
-        #expect(headphones.reason == "microphone in use by us.zoom.xos")
-        #expect(decide(.speech, ListeningContext(microphoneUsers: call, headphones: false)) { $0.microphoneGuard = false }
-            .loudness == .speech)
-        #expect(decide(.speech, ListeningContext(microphoneUsers: call, headphones: false)) {
-            $0.microphoneGuardExemptions = ["US.ZOOM.XOS"]
-        }.loudness == .speech)
+    @Test(arguments: [true, false])
+    func aLiveMicrophoneHoldsTheWordsOnAnyOutput(headphones: Bool) {
+        let call = ListeningContext(microphone: .inUse, microphoneUsers: ["us.zoom.xos"], headphones: headphones)
+        let decision = decide(.speech, call)
+        #expect(decision == .init(loudness: .speech, reason: "microphone in use by us.zoom.xos", waitsForMicrophone: true))
+        // A chime has no words to hold.
+        #expect(decide(.chime, call) == .init(loudness: .chime, reason: nil))
+        #expect(decide(.speech, call) { $0.microphoneGuard = false } == .init(loudness: .speech, reason: nil))
+    }
+
+    @Test(arguments: [false, nil] as [Bool?])
+    func aCallOnSpeakersGetsNoChime(headphones: Bool?) {
+        let call = ListeningContext(
+            microphone: .inUse, microphoneUsers: ["us.zoom.xos"], headphones: headphones, callOnMicrophone: true)
+        #expect(decide(.speech, call) == .init(
+            loudness: .speech, reason: "a call is on speakers, no chime; microphone in use by us.zoom.xos",
+            waitsForMicrophone: true, chimeAllowed: false))
+        #expect(decide(.chime, call)
+            == .init(loudness: .silent, reason: "a call is on speakers, no chime", chimeAllowed: false))
+        #expect(decide(.chime, call) { $0.microphoneGuard = false } == .init(loudness: .chime, reason: nil))
+    }
+
+    @Test func aCallOnHeadphonesKeepsTheChime() {
+        let call = ListeningContext(
+            microphone: .inUse, microphoneUsers: ["us.zoom.xos"], headphones: true, callOnMicrophone: true)
+        #expect(decide(.speech, call).chimeAllowed)
+        #expect(decide(.chime, call) == .init(loudness: .chime, reason: nil))
+    }
+
+    @Test func onlyACallApplicationAmongTheCountedUsersIsACall() {
+        let zoom = AudioProcess(identifier: "us.zoom.xos")
+        let dictation = AudioProcess(identifier: "com.example.Dictation")
+        let helper = AudioProcess(
+            identifier: "helper", executablePath: "/Applications/zoom.us.app/Contents/Frameworks/helper")
+        #expect(SilenceGuards.includesCallApplication([dictation, zoom], countedUsers: [dictation.identifier, zoom.identifier]))
+        #expect(SilenceGuards.includesCallApplication([helper], countedUsers: ["helper"]))
+        #expect(!SilenceGuards.includesCallApplication([dictation], countedUsers: [dictation.identifier]))
+        // An exempted call app is not among the counted users.
+        #expect(!SilenceGuards.includesCallApplication([zoom], countedUsers: []))
+    }
+
+    @Test func wordsAlsoWaitWhileAUseMayStillBeAProbeAndJustAfterOne() {
+        #expect(decide(.speech, ListeningContext(microphone: .probing, microphoneUsers: ["Dictation"])).waitsForMicrophone)
+        let released = decide(.speech, ListeningContext(microphone: .recentlyReleased, microphoneUsers: ["Dictation"]))
+        #expect(released.waitsForMicrophone)
+        #expect(released.reason == "microphone released moments ago")
     }
 
     @Test func focusMakesEverythingOneStepQuieter() {
@@ -45,10 +79,13 @@ import Testing
         #expect(decide(.speech, ListeningContext(headphones: true)) { $0.headphonesOnly = true }.loudness == .speech)
     }
 
-    @Test func guardsCombine() {
-        let decision = decide(.speech, ListeningContext(focusActive: true, microphoneUsers: ["Dictation"], headphones: true))
-        #expect(decision.loudness == .silent)
-        #expect(decision.reason == "microphone in use by Dictation; Focus is on")
+    @Test func onlyWordsThatWouldBeSpokenAreHeld() {
+        let dictating = ListeningContext(
+            focusActive: true, microphone: .inUse, microphoneUsers: ["Dictation"], headphones: true)
+        #expect(decide(.speech, dictating) == .init(loudness: .chime, reason: "Focus is on"))
+        let speakers = ListeningContext(microphone: .inUse, microphoneUsers: ["Dictation"], headphones: false)
+        #expect(decide(.speech, speakers) { $0.headphonesOnly = true }
+            == .init(loudness: .chime, reason: "not on headphones"))
     }
 
     @Test func focusIsReadFromTheAssertionsFile() {

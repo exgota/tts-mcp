@@ -12,10 +12,11 @@ let usage = """
                         choose the voice and the volume (0 to 1) by ear and connect the
                         agents on this Mac; with a value, set it without asking
       tts-mcp history [COUNT] | --reject [NAME] [--because TEXT] | --replay
-                        the lines finished turns sent to be spoken, newest first;
-                        --reject keeps one (the latest, or by the name the list
-                        shows) as wrong with its message, --replay shows what the
-                        rules say for the rejected ones today
+                        the lines finished turns sent to be spoken, and those given
+                        up while the microphone was in use, newest first; --reject
+                        keeps one (the latest finished turn's, or by the name the
+                        list shows) as wrong with its message, --replay shows what
+                        the rules say for the rejected ones today
       tts-mcp hook [--dry-run]
                         announce one hook event of Claude Code or Codex read from
                         standard input (see Scripts/install_hooks.py); --dry-run prints

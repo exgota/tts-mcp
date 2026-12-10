@@ -271,7 +271,7 @@ import Testing
     }
 
     @Test func whatIsNotReadAloudMayBePassedOver() {
-        let links = "I updated [Daemon.swift](/Users/a/p/Sources/Daemon.swift:12), [HookCommand.swift](/p/HookCommand.swift:40) "
+        let links = "I updated [Daemon.swift](/p/Sources/Daemon.swift:12), [HookCommand.swift](/p/HookCommand.swift:40) "
             + "and [main.swift](/p/main.swift:3) so the daemon logs it. Do you want [the docs](docs/architecture.md) updated too?"
         #expect(QuotationCheck.stretches(of: SpokenSummary.line(for: links), in: links) == 1)
         let commits = "The retry fix (`a1b2c3d`), the docs (`d4e5f6a`), the tag (`0f9e8d7`) and CI (`run 12`) are all on main now. Should I delete the branch?"
@@ -377,6 +377,24 @@ import Testing
             date: later, session: "session-9", speaker: nil, source: "first_sentence", line: "fourth", message: "the fourth message"))
         let names = try FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("recent").path)
         #expect(names.count == 1)
+    }
+
+    @Test func expiredLinesAreRemovedWithoutANewOneAndRejectedOnesStay() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("history-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let history = SpokenLineHistory(
+            recentDirectory: folder.appendingPathComponent("recent"), rejectedDirectory: folder.appendingPathComponent("rejected"))
+        func entry(_ date: Double, _ line: String) -> SpokenLineHistory.Entry {
+            SpokenLineHistory.Entry(date: date, session: line, speaker: nil, source: "first_sentence", line: line, message: line)
+        }
+        history.record(entry(1_000, "old"))
+        history.record(entry(5_000, "newer"))
+        try history.reject(entry(1_000, "old"), reason: nil)
+        #expect(history.removeExpired(now: Date(timeIntervalSince1970: 1_000 + SpokenLineHistory.retention)) == 0)
+        #expect(history.removeExpired(now: Date(timeIntervalSince1970: 2_000 + SpokenLineHistory.retention)) == 1)
+        let names = try FileManager.default.contentsOfDirectory(atPath: history.recentDirectory.path)
+        #expect(names.count == 1 && names[0].contains("newer"))
+        #expect(history.rejected().map(\.line) == ["old"])
     }
 }
 

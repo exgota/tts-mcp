@@ -3,18 +3,17 @@ import CoreAudio
 import Darwin
 import Foundation
 
-/// Reads what the silence guards need, only when an alert is about to play. Each read is a few
-/// Core Audio property queries or one small file, well under a millisecond once Core Audio is up.
+/// Reads what the silence guards and the ducking decision need, when an alert is about to play; the
+/// microphone also four times a second (`MicrophoneMonitor`). Each read is a few Core Audio property
+/// queries or one small file, a few milliseconds at most once Core Audio is up.
 enum ListeningProbe {
-    /// The parts of the context that the enabled guards need. The client's Focus reading comes
-    /// first: under launchd the daemon itself is usually refused the file.
+    /// The parts of the context that the enabled guards need, apart from the microphone's, which
+    /// `MicrophoneMonitor` follows. The client's Focus reading comes first: under launchd the daemon
+    /// itself is usually refused the file.
     static func context(for settings: NotificationSettings, reportedFocus: Bool?) -> ListeningContext {
         var context = ListeningContext()
         if settings.respectFocus { context.focusActive = reportedFocus ?? FocusState.isActive() }
-        if settings.microphoneGuard { context.microphoneUsers = microphoneUsers() }
-        let microphoneCounts = !SilenceGuards.countedMicrophoneUsers(
-            context.microphoneUsers, exemptions: settings.microphoneGuardExemptions).isEmpty
-        if settings.headphonesOnly || microphoneCounts { context.headphones = outputIsHeadphones() }
+        if settings.headphonesOnly { context.headphones = outputIsHeadphones() }
         return context
     }
 
@@ -37,17 +36,35 @@ enum ListeningProbe {
     /// recording, so music on a headset that also has a microphone does not count. Asking every client
     /// takes about 2 ms, so it is done only when a device with inputs is running at all (0.04 ms).
     static func microphoneUsers() -> [String] {
-        guard inputDeviceIsRunning() else { return [] }
         var users: [String] = []
-        for process in objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList) {
-            guard number(process, kAudioProcessPropertyIsRunningInput) == 1 else { continue }
-            var identifier = pid_t(0)
-            guard read(process, kAudioProcessPropertyPID, &identifier), identifier != getpid() else { continue }
-            let name = string(process, kAudioProcessPropertyBundleID).flatMap { $0.isEmpty ? nil : $0 }
-                ?? processName(identifier) ?? "process \(identifier)"
-            if !users.contains(name) { users.append(name) }
+        for process in recordingProcesses() where !users.contains(process.identifier) {
+            users.append(process.identifier)
         }
         return users
+    }
+
+    /// Every other process recording from an input device.
+    static func recordingProcesses() -> [AudioProcess] {
+        guard inputDeviceIsRunning() else { return [] }
+        return processes(running: kAudioProcessPropertyIsRunningInput)
+    }
+
+    /// Every other process with sound output running, which is as close as Core Audio comes to
+    /// "playing": an app that holds its output open in silence is among them.
+    static func playingProcesses() -> [AudioProcess] {
+        processes(running: kAudioProcessPropertyIsRunningOutput)
+    }
+
+    /// Other processes for which `activity`, running input or running output, is true.
+    private static func processes(running activity: AudioObjectPropertySelector) -> [AudioProcess] {
+        objects(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList).compactMap { process in
+            guard number(process, activity) == 1 else { return nil }
+            var identifier = pid_t(0)
+            guard read(process, kAudioProcessPropertyPID, &identifier), identifier != getpid() else { return nil }
+            let name = string(process, kAudioProcessPropertyBundleID).flatMap { $0.isEmpty ? nil : $0 }
+                ?? processName(identifier) ?? "process \(identifier)"
+            return AudioProcess(identifier: name, executablePath: executablePath(identifier))
+        }
     }
 
     /// Whether any device with input streams is running for some process. A device runs for output
@@ -123,6 +140,12 @@ enum ListeningProbe {
     private static func processName(_ identifier: pid_t) -> String? {
         var buffer = [CChar](repeating: 0, count: 256)
         guard proc_name(identifier, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
+
+    private static func executablePath(_ identifier: pid_t) -> String {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(identifier, &buffer, UInt32(buffer.count)) > 0 else { return "" }
         return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 }

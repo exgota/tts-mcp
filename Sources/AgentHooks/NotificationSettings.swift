@@ -17,6 +17,7 @@ import Foundation
 ///       "microphone_guard": true,
 ///       "microphone_guard_exemptions": [],
 ///       "headphones_only": false,
+///       "duck_other_audio": true,
 ///       "project_voices": { "tts-mcp": "am_michael", "~/Projects/site": "bf_emma" }
 ///     }
 public struct NotificationSettings: Equatable {
@@ -52,7 +53,8 @@ public struct NotificationSettings: Equatable {
     /// Finished turns at least this long are summarized aloud; shorter ones only chime.
     public var summaryOverSeconds = 20.0
     /// A new prompt stops the alert that is playing and clears the waiting ones, except urgent
-    /// alerts of other sessions.
+    /// alerts of other sessions. Off, a prompt still drops its own session's line that waits for the
+    /// microphone.
     public var interruptOnPrompt = true
     /// Within this many seconds of an announcement of the same turn, another one plays only when it
     /// is louder, so a Notification that fires with a Stop is not heard twice. 0 turns it off.
@@ -60,13 +62,15 @@ public struct NotificationSettings: Equatable {
     public var announceSpeaker = SpeakerAnnouncement.onChange
     /// While a Focus (Do Not Disturb, Work, Sleep and so on) is on, every alert is one step quieter.
     public var respectFocus = true
-    /// While another app records from the microphone (a call, a dictation), nothing plays through
-    /// speakers, where the microphone would pick it up, and headphones get the chime only.
+    /// While another app records from the microphone (a call, a dictation), an alert plays its chime
+    /// and its words are held until the microphone is free (`HeldLines`).
     public var microphoneGuard = true
     /// Apps whose microphone use does not count, by bundle identifier or process name.
     public var microphoneGuardExemptions: [String] = []
     /// Words only through headphones; through anything else an alert plays its chime only.
     public var headphonesOnly = false
+    /// While a line is spoken, the sound of other apps is turned down (`AudioDucking`).
+    public var duckOtherAudio = true
     /// A voice per project. A key is a project name (the main checkout's folder) or a path that
     /// starts with `/` or `~` and covers the project's folder or its main checkout.
     public var projectVoices: [String: String] = [:]
@@ -134,6 +138,7 @@ public struct NotificationSettings: Equatable {
         settings.respectFocus = try flag("respect_focus") ?? settings.respectFocus
         settings.microphoneGuard = try flag("microphone_guard") ?? settings.microphoneGuard
         settings.headphonesOnly = try flag("headphones_only") ?? settings.headphonesOnly
+        settings.duckOtherAudio = try flag("duck_other_audio") ?? settings.duckOtherAudio
         if let value = object["microphone_guard_exemptions"] {
             guard let names = value as? [String] else {
                 throw Malformed(description: "microphone_guard_exemptions must be a list of app identifiers")

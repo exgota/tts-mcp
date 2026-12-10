@@ -20,7 +20,8 @@ enum ServiceClient {
     private static func exchange(_ descriptor: Int32, _ request: ServiceRequest, patience: Int) throws -> ServiceReply {
         defer { close(descriptor) }
         var request = request
-        if request.command != .interrupt, request.focusActive == nil { request.focusActive = FocusState.isActive() }
+        let reportsPrompt = request.command == .interrupt || request.command == .cancelHeld
+        if !reportsPrompt, request.focusActive == nil { request.focusActive = FocusState.isActive() }
         LocalSocket.setTimeout(descriptor, seconds: patience)
         try LocalSocket.writeLine(descriptor, try JSONEncoder().encode(request))
         return try JSONDecoder().decode(ServiceReply.self, from: try LocalSocket.readLine(descriptor))

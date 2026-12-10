@@ -1,13 +1,13 @@
 import AgentHooks
 import Foundation
 
-/// `tts-mcp history`: the lines finished turns sent to be spoken, newest first, and what to do
-/// with one that was wrong.
+/// `tts-mcp history`: the lines finished turns sent to be spoken, and those given up while the
+/// microphone was in use, newest first, and what to do with one that was wrong.
 ///
 ///     tts-mcp history [COUNT]                       the latest lines (5 unless COUNT is given)
 ///     tts-mcp history --reject [NAME] [--because TEXT]
-///                                                   keep the line with that name, or the latest,
-///                                                   as a wrong one
+///                                                   keep the line with that name, or the latest
+///                                                   finished turn's, as a wrong one
 ///     tts-mcp history --replay                      what the rules say today for each rejected line
 enum HistoryCommand {
     static func run(_ arguments: [String]) {
@@ -35,10 +35,11 @@ enum HistoryCommand {
         if replay { return printReplay(history) }
         if reject {
             // A name, not a place in the list: other threads may speak between the listing and this.
-            let recent = history.recent(limit: .max)
-            guard let entry = name.map({ wanted in recent.first { SpokenLineHistory.identifier(of: $0) == wanted } })
-                ?? recent.first
-            else { fail("there is no line named '\(name ?? "")'; `tts-mcp history` lists the recent ones") }
+            guard let entry = lineToReject(named: name, among: history.recent(limit: .max))
+            else {
+                fail(name.map { "there is no line named '\($0)'; `tts-mcp history` lists the recent ones" }
+                    ?? "there is no finished turn's line to reject; `tts-mcp history` lists what there is")
+            }
             do {
                 let url = try history.reject(entry, reason: reason)
                 print("Kept as a wrong line: \(url.path)")
@@ -50,8 +51,15 @@ enum HistoryCommand {
             return
         }
         let recent = history.recent(limit: count)
-        if recent.isEmpty { print("No finished turn has been spoken in the last two days.") }
+        if recent.isEmpty { print("No line has been recorded in the last two days.") }
         for entry in recent { print(describe(entry)) }
+    }
+
+    /// The line `--reject` means: the one named, else the latest finished turn's. One that was given
+    /// up was never heard, so it is rejected only by name. `recent` is newest first.
+    static func lineToReject(named name: String?, among recent: [SpokenLineHistory.Entry]) -> SpokenLineHistory.Entry? {
+        if let name { return recent.first { SpokenLineHistory.identifier(of: $0) == name } }
+        return recent.first { $0.source != SpokenLineHistory.givenUpSource }
     }
 
     private static func describe(_ entry: SpokenLineHistory.Entry) -> String {
@@ -66,7 +74,8 @@ enum HistoryCommand {
     }
 
     /// Where the line came from and what the check found, in words.
-    private static func proof(_ entry: SpokenLineHistory.Entry) -> String {
+    static func proof(_ entry: SpokenLineHistory.Entry) -> String {
+        if entry.source == SpokenLineHistory.givenUpSource { return "not spoken: the microphone was not free in time" }
         if entry.source == "agent_note" { return "the agent's own line, said as written" }
         guard entry.withheld == nil else { return "taken from the message; it did not quote it, so it was not said" }
         guard let stretches = entry.stretches else { return "taken from the message; not a quotation of it" }
@@ -84,7 +93,8 @@ enum HistoryCommand {
         for entry in rejected {
             let before = entry.withheld ?? entry.line
             guard !entry.message.isEmpty else {
-                print("no message kept (the agent's own line)\n   was: \(before)")
+                let kind = entry.source == SpokenLineHistory.givenUpSource ? "an alert given up" : "the agent's own line"
+                print("no message kept (\(kind))\n   was: \(before)")
                 continue
             }
             let now = TurnSummary.make(from: entry.message)

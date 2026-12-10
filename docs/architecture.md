@@ -23,7 +23,11 @@ Two kinds of client feed it, both short-lived and both returning at once:
   `tts_status` tools that forwards requests over the Unix socket.
 
 The silence guards (microphone, Focus, headphones) run in the daemon just before an alert plays,
-so they apply to every client and see the moment the sound would start.
+so they apply to every client and see the moment the sound would start. An alert whose words wait
+for the microphone leaves the queue after its chime, and returns to it, in its arrival order, once
+the microphone is free. A call app recording while the output is speakers gets no chime, which would
+reach the people on the call; dictation and headphones keep it. One that is given up goes into the spoken-line history, unless the hook has
+put it there already.
 
 ## Engineering choices
 
@@ -77,6 +81,15 @@ Measured on a base M4 Mac mini (16 GB, macOS 27.0.1) with the release build.
   warm at the same signal-to-noise. It costs 160 to 175 MB resident (about 420 MB peak), loads
   340 ms slower and holds memory after it is unloaded, and it does not help 3 s alerts. A 7 s alert
   is rare, so the memory is not worth it.
+- **Ducking.** While a line is spoken the daemon turns the other processes on the output device
+  down with `AudioDeviceDuck`, a private Core Audio call that leaves the caller at full level and
+  asks for no permission. It is looked up with `dlsym`, so a macOS without it costs only the
+  ducking. Lowering the system volume would lower the voice too, pausing media breaks differently
+  in each app, and per-app process taps need the System Audio Recording permission. The decision is
+  made as the line starts to play, not when it is queued. A `defer` around playback gives the level
+  back after the last word, an interrupt or an error, and the daemon's SIGTERM, SIGINT and SIGHUP
+  handlers do so when it is stopped. After a crash or SIGKILL nothing of ours runs, and Core Audio
+  is relied on to drop a process's ducking with the process.
 - **Hooks in the foreground.** Claude Code kills background (`async`) hooks when it exits, which
   loses the last announcement of a session that ends after its turn (seen with `claude -p`). So the
   hooks run in the foreground.
@@ -116,6 +129,12 @@ Measured on a base M4 Mac mini (16 GB, macOS 27.0.1) with the release build.
 - **A subagent is not the thread.** Codex and Claude Code run a subagent's hooks under the
   parent's `session_id` with an `agent_id`. Those events are ignored, apart from a permission
   request, so a subagent neither restarts the parent's turn nor silences it with its own `speak`.
+- **A turn is told apart by its identifier.** A message sent while a turn runs fires the prompt
+  hook again. Claude Code gives it the running turn's `prompt_id` and Codex its `turn_id`, and
+  the next turn gets a new one, also after an interrupt, which sends no Stop. So such a message
+  keeps the turn's start, and what an interrupted turn said or left to be said stays with it. A
+  program that sends neither is read by its Stop: a prompt joins the turn until one arrives, so
+  after an interrupt the next turn takes over the length, the `speak` call and the line.
 - **No hidden marker in the message.** A line for the voice inside an HTML comment is invisible
   in T3 Code's markdown but printed by terminal clients, so the agent's line travels through the
   tool call, which every client shows the same way.
@@ -128,6 +147,13 @@ Measured on a base M4 Mac mini (16 GB, macOS 27.0.1) with the release build.
   and later), so music on a headset with a microphone does not count, and the daemon's own playback
   never does. A device-level check skips the per-process scan while no input device runs: about
   0.04 ms, against about 2 ms for the scan.
+- **Held, not silenced.** An alert that only chimes while you dictate loses its line, and dictating
+  is when agents finish. So the words wait. The daemon reads the microphone four times a second,
+  also between alerts, because how long it has been in use (a use under 1 s is a probe) and when it
+  was released (words wait 5 s after that) cannot be asked of Core Audio afterwards. With no input
+  device running a reading costs about 0.02 ms of processor time. Polling was chosen over property
+  listeners so that one tested read answers every question. The 2 minute limit is meant to outlast
+  a dictation and not a call.
 
 ## Model pack
 
@@ -153,7 +179,7 @@ it, copy its manifest to `Scripts/model_manifest.sha256`, upload the folder and 
 | `~/.config/tts-mcp/notifications.json` | voice, volume, hook and guard settings (optional), kept likewise |
 | `~/.config/tts-mcp/rejected_lines/` | spoken lines you rejected, each with its message, kept likewise |
 | `~/.claude/settings.json`, `~/.codex/hooks.json` | the hook entries, from `Scripts/install_hooks.py` |
-| `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` | when each session's turn began and was last announced, and two days of spoken lines with their messages |
+| `$(getconf DARWIN_USER_TEMP_DIR)tts-mcp-turns/` | when each session's turn began and was last announced, and two days of spoken lines with their messages, and of lines given up unspoken; older lines are removed when the daemon starts and when a line is recorded |
 | `~/Library/LaunchAgents/local.tts_mcp.daemon.plist` | `launchd` user agent, restarts 1 s after a crash |
 | `~/Library/Caches/tts-mcp/` | the programs Core ML compiles for this Mac |
 | `~/.local/src/tts-mcp/` | source checkout, when installed with `install_from_source.sh` |
@@ -164,10 +190,22 @@ chip. Later starts take 1 to 2 s.
 ## Limits
 
 - Alerts queued or playing when the daemon is killed are lost.
-- An alert the microphone guard silences is dropped, not held until the microphone is free.
+- Held lines are in memory: one that waits when the daemon stops is lost.
+- A held line is dropped only by a prompt the hooks report. An approval request or a question that
+  you answer in the agent's own dialog, without sending a message, is still spoken afterwards.
+- `speak` and `say` carry no session, so no prompt drops their held lines.
+- With `interrupt_on_prompt` off, the hook still reports each of the person's prompts, as
+  `cancelHeld`: the daemon then drops only that thread's lines that wait for the microphone.
+- Once an alert has begun, a microphone that comes on does not hold it.
 - A Focus started by a schedule or an automation was not tested; only one switched on by hand was
   seen in `Assertions.json`.
 - A Bluetooth speaker cannot be told apart from headphones.
+- `AudioDeviceDuck` is private: a macOS update may change or remove it. It has run on macOS 27.0.1
+  only, and that Core Audio releases the ducking of a killed daemon was not tested.
+- A meeting in a browser tab with the microphone off cannot be told from a video, so it is turned
+  down while a line is spoken.
+- An app that keeps its sound output running in silence counts as playing. If it is a call app,
+  nothing is turned down while it does.
 - Text is cut at 1,200 characters. This is for notifications, not audiobooks.
 - The Codex hooks follow Codex's documented format (0.174) and were exercised with events of that
   shape, not yet by a Codex session. Codex runs a hook only after it is approved with `/hooks`,

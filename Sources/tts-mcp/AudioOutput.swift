@@ -1,3 +1,4 @@
+import AgentHooks
 import AudioToolbox
 import CoreAudio
 import Foundation
@@ -31,7 +32,7 @@ enum AudioOutput {
 
     static let maximumAttempts = 3
 
-    static func defaultDeviceName() -> String? {
+    static func defaultDevice() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -40,21 +41,37 @@ enum AudioOutput {
         guard AudioObjectGetPropertyData(
             AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
             device != 0 else { return nil }
-        address.mSelector = kAudioObjectPropertyName
+        return device
+    }
+
+    static func defaultDeviceName() -> String? {
+        guard let device = defaultDevice() else { return nil }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var name: Unmanaged<CFString>?
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr else { return nil }
         return name?.takeRetainedValue() as String?
     }
 
     /// Calls `speech` once, after the chime has started. Only device failures are retried; an
     /// error from `speech` ends the alert.
+    ///
+    /// This is the one way words are played, so ducking lives here: `deviceToDuck` is asked as the
+    /// chime starts, and on the device it returns other apps stay turned down until the line has
+    /// ended, however it ends.
     static func play(
-        chime: [Float], volume: Float, log: (String) -> Void, stop: @escaping () -> Bool,
-        speech: () throws -> [Float]
+        chime: [Float], volume: Float, ducker: AudioDucker, deviceToDuck: () -> AudioDeviceID?,
+        log: (String) -> Void, stop: @escaping () -> Bool, speech: () throws -> [Float]
     ) throws -> Playback {
         var opening: Sound?
         do { opening = try Sound(chime, volume: volume) } catch { log("chime failed: \(error.localizedDescription)") }
+        // Deferred before everything else here, so it runs last, after our own sound has ended.
+        defer { if !ducker.restore() { log("AudioDeviceDuck failed; other audio may still be turned down") } }
+        if let device = deviceToDuck(), !ducker.duckOthers(on: device) {
+            log("AudioDeviceDuck failed; other audio was not turned down")
+        }
         // Kept until the speech has played, so the device stays awake between the two.
         defer { withExtendedLifetime(opening) {} }
         // Watches the chime while synthesis runs: notes when the device started it, and is done when

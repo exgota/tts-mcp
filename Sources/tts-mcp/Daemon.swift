@@ -1,4 +1,5 @@
 import AgentHooks
+import CoreAudio
 import Darwin
 import Foundation
 import SpeechEngine
@@ -12,6 +13,9 @@ final class Daemon {
     private let stateLock = NSLock()
     private var state = "loading"
     private let voiceNames: [String]
+    private let ducker = AudioDucker()
+    private let microphone = MicrophoneMonitor()
+    private var terminationSources: [DispatchSourceSignal] = []
 
     init() {
         let voices = ServiceConfiguration.modelDirectory.appendingPathComponent("voices").path
@@ -21,6 +25,7 @@ final class Daemon {
 
     func run() throws -> Never {
         signal(SIGPIPE, SIG_IGN)
+        restoreOtherAudioOnTermination()
         try FileManager.default.createDirectory(
             at: ServiceConfiguration.dataDirectory, withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -33,8 +38,13 @@ final class Daemon {
             flock(lock, LOCK_EX)
         }
         removeOutdatedCompileCaches()
+        let expired = SpokenLineHistory().removeExpired()
+        if expired > 0 { log("removed \(expired) spoken line\(expired == 1 ? "" : "s") older than two days") }
         let listener = try LocalSocket.listen(at: ServiceConfiguration.socketPath)
         log("listening, version \(ServiceConfiguration.version), process \(getpid())")
+        if !ducker.isAvailable { log("this macOS has no AudioDeviceDuck; other audio is not turned down") }
+
+        microphone.start { [weak self] state in self?.resolveHeldLines(state) }
 
         let speaker = Thread { self.speakAlerts() }
         speaker.qualityOfService = .userInteractive
@@ -52,6 +62,22 @@ final class Daemon {
                 self.serve(connection)
                 close(connection)
             }
+        }
+    }
+
+    /// launchd stops the daemon with SIGTERM, a terminal with SIGINT or SIGHUP: other audio gets its
+    /// level back before the process ends. A crash or SIGKILL runs none of this and relies on Core
+    /// Audio dropping a process's ducking with the process.
+    private func restoreOtherAudioOnTermination() {
+        terminationSources = [SIGTERM, SIGINT, SIGHUP].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .global(qos: .userInteractive))
+            source.setEventHandler { [ducker] in
+                ducker.shutDown()
+                _exit(0)
+            }
+            source.resume()
+            return source
         }
     }
 
@@ -120,7 +146,9 @@ final class Daemon {
             }
             guard let queued = queue.add(
                 request: speech, volume: volume(request, settings), session: request.session,
-                focusActive: request.focusActive, speaker: request.speaker, requestToPerson: request.requestToPerson)
+                focusActive: request.focusActive, speaker: request.speaker, requestToPerson: request.requestToPerson,
+                permissionRequest: request.permissionRequest ?? false,
+                recordedInHistory: request.recordedInHistory ?? false)
             else {
                 return ServiceReply(ok: false, error: "queue is full (\(ServiceConfiguration.queueLimit) alerts)")
             }
@@ -141,6 +169,26 @@ final class Daemon {
             let stopped = queue.interrupt(promptSession: request.session ?? "")
             if stopped > 0 { log("a new prompt stopped \(stopped) alert\(stopped == 1 ? "" : "s")") }
             return ServiceReply(ok: true, stopped: stopped)
+        case .cancelHeld:
+            let dropped = queue.cancelHeldLines(
+                promptSession: request.session ?? "", wouldBeHeld: heldIfTakenNow())
+            if dropped > 0 { log("a new prompt dropped \(dropped) held alert\(dropped == 1 ? "" : "s")") }
+            return ServiceReply(ok: true, stopped: dropped)
+        }
+    }
+
+    /// Whether the words of a waiting alert would be held were it taken now, by the same guards that
+    /// decide it then.
+    private func heldIfTakenNow() -> (Alert) -> Bool {
+        let settings = NotificationSettings.load().settings
+        guard settings.microphoneGuard else { return { _ in false } }
+        // A probe has held nothing yet, and may be over before it could.
+        let read = microphone.read().state
+        let state = read == .probing ? .free : read
+        return { alert in
+            var context = ListeningProbe.context(for: settings, reportedFocus: alert.focusActive)
+            context.microphone = state
+            return SilenceGuards.apply(.speech, settings: settings, context: context).waitsForMicrophone
         }
     }
 
@@ -170,7 +218,7 @@ final class Daemon {
         let memory = ProcessFootprint.current()
         return ServiceStatus(
             version: ServiceConfiguration.version, processIdentifier: getpid(), state: currentState(),
-            uptimeSeconds: Date().timeIntervalSince(startedAt), queued: snapshot.queued,
+            uptimeSeconds: Date().timeIntervalSince(startedAt), queued: snapshot.queued, held: snapshot.held,
             speaking: snapshot.speaking, completed: snapshot.completed, failed: snapshot.failed,
             interrupted: snapshot.interrupted, footprintBytes: memory.current, peakFootprintBytes: memory.peak,
             outputDevice: AudioOutput.defaultDeviceName(), voices: voiceNames,
@@ -188,6 +236,7 @@ final class Daemon {
             var alert = queue.take()
             let cancellation = alert.cancellation
             let stop = { cancellation.isCancelled }
+            var parked = false
             autoreleasepool {
                 do {
                     // Playback supplies the chime itself, ahead of synthesis.
@@ -196,12 +245,22 @@ final class Daemon {
                     let chime = SpeechSynthesizer.chime(request.priority)
                     alert.record.outputDevice = AudioOutput.defaultDeviceName()
                     let (decision, settings) = silenceGuards(
-                        request.text.isEmpty ? .chime : .speech, reportedFocus: alert.focusActive)
+                        request.text.isEmpty ? .chime : .speech, reportedFocus: alert.focusActive, stop: stop)
                     alert.record.loudness = decision.loudness.description
                     alert.record.guardReason = decision.reason
                     if decision.loudness == .silent { return }
                     if stop() { throw AudioOutput.Interrupted() }
+                    if decision.waitsForMicrophone {
+                        try hold(
+                            &alert, chime: decision.chimeAllowed ? chime : nil, reason: decision.reason, stop: stop)
+                        parked = true
+                        return
+                    }
+                    // From here a prompt no longer finds this alert waiting for the microphone.
+                    guard queue.beginPlayback() else { throw AudioOutput.Interrupted() }
                     if decision.loudness == .chime {
+                        // A line that was held has had its chime.
+                        if alert.heldUntil != nil { return }
                         let playback = try AudioOutput.playChime(chime, volume: alert.volume, log: log, stop: stop)
                         alert.record.audioSeconds = Double(chime.count) / Double(SpeechSynthesizer.sampleRate)
                         alert.record.playbackAttempts = playback.attempts
@@ -226,7 +285,15 @@ final class Daemon {
                         alert.record.characters = request.text.count
                     }
                     alert.record.startedAt = Date().timeIntervalSince1970
-                    let playback = try AudioOutput.play(chime: chime, volume: alert.volume, log: log, stop: stop) {
+                    let deviceToDuck = { () -> AudioDeviceID? in
+                        let decision = self.duckingDecision(volume: alert.volume, settings: settings)
+                        alert.record.ducking = decision.description
+                        return decision == .duck ? AudioOutput.defaultDevice() : nil
+                    }
+                    let playback = try AudioOutput.play(
+                        chime: chime, volume: alert.volume, ducker: ducker, deviceToDuck: deviceToDuck,
+                        log: log, stop: stop
+                    ) {
                         let rendered = try synthesizer.render(request)
                         alert.record.synthesisMilliseconds = rendered.synthesisSeconds * 1000
                         alert.record.stages = rendered.stages
@@ -244,23 +311,84 @@ final class Daemon {
                     log("alert \(alert.record.identifier) failed: \(error.localizedDescription)")
                 }
             }
+            // It is finished when it comes back and is played, or is given up.
+            if parked { continue }
             alert.record.finishedAt = Date().timeIntervalSince1970
             queue.finish(alert.record)
         }
+    }
+
+    /// Puts an alert whose words wait for the microphone aside, after its chime the first time; nil
+    /// when no chime may play. A prompt that makes it stale in the meantime throws `Interrupted`.
+    private func hold(_ alert: inout Alert, chime: [Float]?, reason: String?, stop: @escaping () -> Bool) throws {
+        queue.holdCurrentWords()
+        if alert.heldUntil == nil {
+            let now = Date()
+            alert.heldUntil = now.addingTimeInterval(HeldLines<Alert>.limitSeconds)
+            alert.record.heldAt = now.timeIntervalSince1970
+            do {
+                if let chime {
+                    let playback = try AudioOutput.playChime(chime, volume: alert.volume, log: log, stop: stop)
+                    alert.record.playbackAttempts = playback.attempts
+                }
+            } catch let failure as AudioOutput.Failure {
+                // The words are still wanted when the device is back.
+                log("alert \(alert.record.identifier): chime failed: \(failure.description)")
+            }
+        }
+        guard queue.park(alert) else { throw AudioOutput.Interrupted() }
+        log("alert \(alert.record.identifier) held: \(reason ?? "microphone in use")")
+    }
+
+    /// Runs after every reading of the microphone.
+    private func resolveHeldLines(_ state: MicrophoneActivity.State) {
+        guard queue.holdsLines else { return }
+        // With the guard switched off meanwhile, nothing waits for the microphone.
+        let guarded = NotificationSettings.load().settings.microphoneGuard
+        let outcome = queue.resolveHeld(guarded ? state : .free, at: Date())
+        if outcome.released > 0 { log("released \(outcome.released) held alert\(outcome.released == 1 ? "" : "s")") }
+        for alert in outcome.dropped {
+            log("alert \(alert.record.identifier) dropped: the microphone was not free in time")
+            if let entry = alert.historyEntryWhenGivenUp { SpokenLineHistory().record(entry) }
+        }
+    }
+
+    /// Read as the line starts, not when it was queued, so it holds for a line that plays late.
+    private func duckingDecision(volume: Float, settings: NotificationSettings) -> AudioDucking.Decision {
+        guard ducker.isAvailable else { return .leave("this macOS has no AudioDeviceDuck") }
+        return AudioDucking.decide(
+            settings: settings, volume: volume, microphoneUsers: ListeningProbe.microphoneUsers(),
+            playing: ListeningProbe.playingProcesses())
     }
 
     private var reportedSettingsProblem: String?
 
     /// The settings file is read for every alert, so edits apply at once; a problem is logged once.
     private func silenceGuards(
-        _ requested: Loudness, reportedFocus: Bool?
+        _ requested: Loudness, reportedFocus: Bool?, stop: () -> Bool
     ) -> (decision: SilenceGuards.Decision, settings: NotificationSettings) {
         let (settings, problem) = NotificationSettings.load()
         if problem != reportedSettingsProblem {
             if let problem { log("settings ignored, \(problem)") }
             reportedSettingsProblem = problem
         }
-        let context = ListeningProbe.context(for: settings, reportedFocus: reportedFocus)
+        var context = ListeningProbe.context(for: settings, reportedFocus: reportedFocus)
+        // A chime waits for no microphone, but a call keeps it off speakers.
+        if settings.microphoneGuard {
+            var reading = microphone.read()
+            // A use that has only just begun may be a probe, which shows within a second.
+            while reading.state == .probing, !stop() {
+                Thread.sleep(forTimeInterval: 0.05)
+                reading = microphone.read()
+            }
+            context.microphone = reading.state
+            context.microphoneUsers = reading.users
+            if reading.state == .inUse, SilenceGuards.includesCallApplication(
+                ListeningProbe.recordingProcesses(), countedUsers: reading.users) {
+                context.callOnMicrophone = true
+                context.headphones = ListeningProbe.outputIsHeadphones()
+            }
+        }
         return (SilenceGuards.apply(requested, settings: settings, context: context), settings)
     }
 

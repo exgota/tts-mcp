@@ -4,7 +4,8 @@ import Foundation
 /// so a line that sounded wrong can be looked up, and kept as a case for the next change to the
 /// rules. What was heard can differ: the daemon may add the thread's name, tell the turn briefly
 /// with others, or play only the chime. `tts-mcp status` shows how each alert was played, without
-/// its words.
+/// its words. The daemon adds the other lines it gives up because the microphone stayed in use
+/// (`givenUpSource`), whose words would otherwise be lost.
 ///
 /// Recent lines live beside the turn ledger for two days. A line the person rejects is copied to
 /// `rejected_lines` beside the settings file, where it stays.
@@ -15,14 +16,14 @@ public struct SpokenLineHistory {
         public var session: String
         /// The thread or project the line was from, when it had a name.
         public var speaker: String?
-        /// Where the line came from, as `TurnSummary.Result.source`.
+        /// Where the line came from, as `TurnSummary.Result.source`, or `givenUpSource`.
         public var source: String
-        /// What the hook sent to be spoken. Empty when the line was withheld.
+        /// What was sent to be spoken. Empty when the line was withheld.
         public var line: String
         public var withheld: String?
         public var stretches: Int?
         /// The agent's final message, as `TurnSummary.bounded` read it. Empty for a line the agent
-        /// wrote itself.
+        /// wrote itself and for one the daemon recorded.
         public var message: String
         /// Why the person rejected the line, when they said.
         public var reason: String?
@@ -43,6 +44,9 @@ public struct SpokenLineHistory {
         }
     }
 
+    /// The source of a line the daemon recorded as it gave it up unspoken: a `speak` call, an
+    /// approval or a failure. `session` is empty when it belonged to none.
+    public static let givenUpSource = "given_up"
     static let recentSuffix = ".spoken-line"
     public static let retention: TimeInterval = 2 * 24 * 3600
 
@@ -56,15 +60,26 @@ public struct SpokenLineHistory {
             ?? NotificationSettings.defaultURL.deletingLastPathComponent().appendingPathComponent("rejected_lines")
     }
 
-    /// Records a line and removes the ones older than `retention`. Never throws: a hook must not fail.
+    /// Records a line and removes the expired ones. Never throws: a hook must not fail.
     public func record(_ entry: Entry) {
         var entry = entry
         entry.message = TurnSummary.bounded(entry.message)
         _ = try? write(entry, to: recentDirectory, suffix: Self.recentSuffix, permissions: 0o700)
+        removeExpired(now: Date(timeIntervalSince1970: entry.date))
+    }
+
+    /// Removes the recent lines older than `retention`; rejected lines stay. The daemon also does
+    /// this as it starts, so lines do not outlive their time while none arrive. Returns how many.
+    @discardableResult
+    public func removeExpired(now: Date = Date()) -> Int {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: recentDirectory.path)) ?? []
-        for name in names where name.hasSuffix(Self.recentSuffix) && isExpired(name, at: entry.date) {
-            try? FileManager.default.removeItem(at: recentDirectory.appendingPathComponent(name))
+        var removed = 0
+        for name in names where name.hasSuffix(Self.recentSuffix) && isExpired(name, at: now.timeIntervalSince1970) {
+            if (try? FileManager.default.removeItem(at: recentDirectory.appendingPathComponent(name))) != nil {
+                removed += 1
+            }
         }
+        return removed
     }
 
     /// The latest lines of the last two days, newest first.

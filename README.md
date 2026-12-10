@@ -66,8 +66,8 @@ claude mcp add --scope user tts-mcp -- "$HOME/.local/bin/tts-mcp" mcp
 codex mcp add tts-mcp -- "$HOME/.local/bin/tts-mcp" mcp
 ```
 
-- **Cursor:** add to `~/.cursor/mcp.json` (replace `YOU` with your username):
-  `{"mcpServers":{"tts-mcp":{"command":"/Users/YOU/.local/bin/tts-mcp","args":["mcp"]}}}`
+- **Cursor:** add to `~/.cursor/mcp.json`:
+  `{"mcpServers":{"tts-mcp":{"command":"${userHome}/.local/bin/tts-mcp","args":["mcp"]}}}`
 - **T3 Code:** Settings → MCP servers → command `~/.local/bin/tts-mcp`, argument `mcp`.
 
 <details>
@@ -139,6 +139,10 @@ that program keeps them was not tested.
 | A subagent, or a T3 Code delegate, finished the turn another agent gave it | Nothing: its result goes to that agent, which reports to you |
 | A repeat within 3 s of the same turn's last announcement, unless it is louder | Nothing |
 | You type a new prompt | Whatever is playing fades out |
+| Another app is using the microphone | The chime now (none on speakers during a call); the line once the microphone has been free for 5 s, unless it is still in use after 2 minutes |
+
+A message you send while a turn is still running joins that turn: its length is counted from the
+prompt that started it, and what the agent said with `speak` before your message still counts.
 
 **The line** is taken from the agent's final message in its own words, without markdown, code or
 links. No model writes it. A second piece of code, which shares nothing with the one that picks
@@ -188,12 +192,40 @@ agent left for the end of its turn are never shortened or combined.
 
 **A new prompt stops the voice.** You are back at the keyboard, so the alert that is playing fades
 out over 30 ms and waiting alerts are dropped, except urgent alerts of other sessions, which still
-play. Silence follows about 80 ms after the prompt's hook fires.
+play. Silence follows about 80 ms after the prompt's hook fires. A line held for the microphone is
+treated differently (below).
 
-**Silence guards.** Just before an alert plays, the daemon checks the moment: through speakers
-nothing plays while another app records from the microphone (a call, a dictation), and through
-headphones only the chime does. While a Focus is on, every alert is one step quieter. With
-`headphones_only`, speakers get the chime and no words. Nothing is polled between alerts.
+**Silence guards.** Just before an alert plays, the daemon checks the moment. While a Focus is on,
+every alert is one step quieter. With `headphones_only`, speakers get the chime and no words. And
+while another app records from the microphone (a call, a dictation), no new line is spoken.
+
+**While the microphone is in use** the chime plays at once and the words are held. The exception is a
+call on speakers: while Zoom, Teams, FaceTime or Webex is recording and the output is not
+headphones, no chime plays, since the people on the call would hear it. A call in a browser is not
+recognized, so it does get the chime.
+
+- They are spoken once the microphone has been free for 5 s, so that a dictation app has time to
+  turn your speech into text and send it. A use shorter than about a second is ignored: some apps
+  only look at the microphone.
+- A message you send in the same thread before then drops its held line, since you have moved on.
+  A held approval request stays. Messages in other threads leave held lines alone, so replying to
+  one thread does not lose what another finished. This holds with `interrupt_on_prompt` off too.
+- If the microphone is still in use 2 minutes after a line was held, the line is not spoken. It is
+  in `tts-mcp history`, whatever it was: a finished turn, an approval, a failure or a `speak` call.
+- Lines that piled up are spoken in the order they arrived, approvals and failures first. Finished
+  turns that come right after another thread's words are told briefly, in one line, as in a busy
+  minute.
+
+A `speak` call or `tts-mcp say` belongs to no thread, so no message drops its held line. The daemon
+reads whether the microphone is in use four times a second; that opens no microphone and asks for
+no permission.
+
+**Other audio steps back.** While a line is spoken, the sound of other apps drops to 30% as the
+chime starts and eases back over 0.8 s when the line ends or is cut off. This happens only when
+another app has sound output running, and never while the microphone is in use or while Zoom, Teams,
+FaceTime or Webex is playing. A chime on its own turns nothing down. Nothing is paused and no
+permission is asked for. It rests on a private macOS call (`AudioDeviceDuck`): on a macOS without
+it, lines play over other audio. `"duck_other_audio": false` turns it off.
 
 ## Settings
 
@@ -215,6 +247,7 @@ apply at once. Every key is optional; these are the defaults, with example quiet
   "microphone_guard": true,
   "microphone_guard_exemptions": [],
   "headphones_only": false,
+  "duck_other_audio": true,
   "project_voices": {
     "tts-mcp": "am_adam",
     "~/Projects/site": "bf_emma",
@@ -231,8 +264,11 @@ apply at once. Every key is optional; these are the defaults, with example quiet
   further step.
 - `duplicate_cooldown_seconds` of 0 turns the repeat check off. Approval requests are never
   treated as repeats.
+- `duck_other_audio` turns other apps down while a line is spoken. `tts-mcp status` shows each
+  spoken alert's `ducking`: that it did, or why not.
 - `microphone_guard_exemptions` takes bundle identifiers or process names (as `tts-mcp status`
-  shows them) of apps that hold the microphone open all the time.
+  shows them) of apps that hold the microphone open all the time. Without that, every line waits
+  for such an app and is given up.
 - `project_voices` gives each project its own voice, so you know which project spoke before the
   words register. A key is a project name, or a path starting with `/` or `~` that covers the
   session's folder or its main checkout; the longest matching path wins over a name. A voice that
@@ -250,7 +286,7 @@ echo '{"hook_event_name":"PermissionRequest","session_id":"x","cwd":"'$PWD'","to
 
 | Guard | Default | When it applies | Effect |
 | --- | --- | --- | --- |
-| `microphone_guard` | on | another app records from the microphone | through speakers nothing plays; through headphones only the chime |
+| `microphone_guard` | on | another app records from the microphone | the chime now, the words when the microphone is free; no chime on speakers during a call |
 | `respect_focus` | on | a Focus is on (Do Not Disturb, Work, Sleep and so on) | one step quieter, like `quiet_hours`; the two add up |
 | `headphones_only` | off | the output is not headphones | the chime, no words |
 
@@ -263,8 +299,9 @@ echo '{"hook_event_name":"PermissionRequest","session_id":"x","cwd":"'$PWD'","to
 - **Headphones.** Bluetooth outputs, and the built-in output while it plays to the headphone jack,
   count as headphones. Built-in speakers, USB, HDMI and AirPlay count as speakers.
 
-`tts-mcp status` (and the `tts_status` tool) shows what the guards see now under `listening`, and
-each recent alert's `loudness` and `guardReason`.
+`tts-mcp status` (and the `tts_status` tool) shows what the guards see now under `listening`, the
+alerts waiting for the microphone under `held`, and each recent alert's `loudness`, `guardReason`
+and, when it was held, `heldAt`.
 
 </details>
 
@@ -296,7 +333,7 @@ tts-mcp say --urgent --voice af_bella "The deploy failed."
 tts-mcp say --output alert.wav "Rendered to a file, not played."
 tts-mcp status
 tts-mcp setup                        # voice, volume and agents, asked one at a time
-tts-mcp history                      # the last lines spoken for finished turns
+tts-mcp history                      # the last finished turns' lines, and any given up
 tts-mcp history --reject k3f9 --because "it skipped the question"
 tts-mcp history --replay
 ```
@@ -307,15 +344,15 @@ Voices: `af_heart` (the built-in default), `af_bella`, `am_adam`, `bf_emma`, or 
 server, `tts-mcp say` or the hooks sets the volume for that client alone, over the `volume` setting.
 
 **When a line was wrong.** `tts-mcp history` lists the lines that finished turns sent to be
-spoken in the last two days, newest first, each with a short name, where it came from and what the
-check found. What you heard can differ: the daemon may put the thread's name first, tell the turn
-briefly with others, or play only the chime; `tts-mcp status` shows how the last alerts were played
-and why, without their words. `--reject` copies the
-latest line, or the one whose name you give, with the message it was taken from, to
-`~/.config/tts-mcp/rejected_lines/`, where it stays until you remove the file. `--replay` runs
-today's rules over every rejected line and shows which now read differently, so a change to the
-rules can be tried against the lines that were wrong before; whether the new line is better is
-yours to judge. The messages are your agents' own words and stay on this Mac.
+spoken in the last two days, and the other lines given up while the microphone was in use, newest
+first, each with a short name, where it came from and what the check found. What you heard can
+differ: the daemon may put the thread's name first, tell the turn briefly with others, or play only
+the chime; `tts-mcp status` shows how the last alerts were played and why, without their words.
+`--reject` copies the latest finished turn's line, or the one whose name you give, with the message
+it was taken from, to `~/.config/tts-mcp/rejected_lines/`, where it stays until you remove the
+file. `--replay` runs today's rules over every rejected line and shows which now read differently,
+so a change to the rules can be tried against the lines that were wrong before; whether the new
+line is better is yours to judge. The messages are your agents' own words and stay on this Mac.
 
 Pull request numbers, versions, `camelCase`, `kebab-case`, `snake_case`, units and common developer
 acronyms are normalized automatically. Add your own in `~/.config/tts-mcp/lexicon.json`, picked up

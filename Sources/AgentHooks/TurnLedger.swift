@@ -8,15 +8,22 @@ import Foundation
 /// removed.
 public struct TurnLedger {
     public enum Entry: String {
-        /// Written when the person submits a prompt.
+        /// When the current turn began, with the session's title. A message sent while the turn
+        /// runs keeps the time.
         case turn
+        /// Written with every prompt: when it was sent, and the turn's identifier.
+        case prompt
+        /// Written when a turn ends (Stop or StopFailure).
+        case turnEnd
         /// Written when the agent calls the `speak` tool.
         case spoke
         /// Written when an approval request is announced.
         case approval
-        /// Written with the turn when its prompt is a session command; holds the command.
+        /// Written with a turn that a session command opened and no other prompt joined; holds the
+        /// command.
         case command
-        /// Written with the turn when another agent asked for it (see `DelegatedTurn`).
+        /// Written with a turn that another agent asked for and the person has not joined (see
+        /// `DelegatedTurn`).
         case delegated
         /// Written whenever an event is announced; holds how loudly and the event, as "speech Stop".
         case announced
@@ -69,6 +76,47 @@ public struct TurnLedger {
         let lines = contents.split(separator: "\n", maxSplits: 1).map(String.init)
         guard let first = lines.first, let seconds = Double(first) else { return nil }
         return (Date(timeIntervalSince1970: seconds), lines.count > 1 ? lines[1] : nil)
+    }
+
+    /// Records a prompt. One sent while a turn runs joins that turn, which keeps its start, so the
+    /// turn's length, and a `speak` call and a line for the end of the turn made before the message,
+    /// still count. `command` and `delegated` describe this prompt (see `SessionCommand` and
+    /// `DelegatedTurn`); a turn is a command's or another agent's only while all its prompts are.
+    /// Returns true when the prompt joined a running turn.
+    @discardableResult
+    public func recordPrompt(
+        session: String, turnIdentifier: String?, at date: Date, title: String? = nil, command: String? = nil,
+        delegated: Bool = false
+    ) -> Bool {
+        exclusively {
+            let running = runningTurnStart(session: session, joinedBy: turnIdentifier)
+            record(.turn, session: session, at: running ?? date, title: title)
+            record(.prompt, session: session, at: date, title: turnIdentifier)
+            if command == nil {
+                remove(.command, session: session)
+            } else if running == nil {
+                record(.command, session: session, at: date, title: command)
+            }
+            if !delegated {
+                remove(.delegated, session: session)
+            } else if running == nil {
+                record(.delegated, session: session, at: date)
+            }
+            return running != nil
+        }
+    }
+
+    /// The start of the turn that a prompt with this identifier joins; nil when the prompt opens a
+    /// turn. Claude Code (`prompt_id`) and Codex (`turn_id`) give a message sent while a turn runs
+    /// that turn's identifier, and the next turn a new one, also after an interrupt, which sends no
+    /// Stop. A program that gives none leaves only the Stop to go by, so after an interrupt the next
+    /// prompt joins too.
+    private func runningTurnStart(session: String, joinedBy identifier: String?) -> Date? {
+        guard let turn = read(.turn, session: session), let previous = read(.prompt, session: session)
+        else { return nil }
+        if let identifier, let running = previous.title { return identifier == running ? turn.date : nil }
+        if let end = read(.turnEnd, session: session), end.date >= turn.date { return nil }
+        return turn.date
     }
 
     // A line for the end of the turn passes from the MCP server, which does not know its session, to
@@ -126,7 +174,9 @@ public struct TurnLedger {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return names.filter { $0.hasSuffix(suffix) && $0 != own }.compactMap { name in
             let other = String(name.dropLast(suffix.count))
-            guard let turn = read(.turn, session: other), turn.date >= date, let title = turn.title else { return nil }
+            guard let turn = read(.turn, session: other), let title = turn.title,
+                  (read(.prompt, session: other)?.date ?? turn.date) >= date
+            else { return nil }
             if let delegated = read(.delegated, session: other), delegated.date >= turn.date { return nil }
             return title
         }

@@ -14,6 +14,7 @@ let package = Package(
         .executableTarget(name: "tts-mcp", dependencies: ["SpeechEngine", "AgentHooks"]),
         .testTarget(name: "SpeechEngineTests", dependencies: ["SpeechEngine"]),
         .testTarget(name: "AgentHooksTests", dependencies: ["AgentHooks"]),
+        .testTarget(name: "tts-mcpTests", dependencies: ["tts-mcp", "AgentHooks", "SpeechEngine"]),
     ],
     swiftLanguageModes: [.v5]
 )

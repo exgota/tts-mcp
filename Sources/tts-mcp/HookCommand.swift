@@ -6,7 +6,8 @@ import SpeechEngine
 /// `tts-mcp hook`: one hook event of Claude Code or Codex on standard input, announced through the
 /// daemon.
 /// Triage is deterministic and runs in this short-lived process, so it costs the daemon nothing.
-/// A prompt (`UserPromptSubmit`) also stops the alert that is playing, when a daemon is running.
+/// A prompt (`UserPromptSubmit`) is also reported to a running daemon, which stops and drops what it
+/// makes stale.
 /// Prints nothing and exits 0 whatever happens, so it never blocks or alters the agent.
 /// `--dry-run` prints the decision as one JSON line and sends nothing to the daemon. It still keeps
 /// the turn ledger, so a sequence of dry runs behaves like a session.
@@ -40,22 +41,21 @@ enum HookCommand {
         case "UserPromptSubmit":
             // Claude Code sends the title only with some prompts; keep the last one it sent.
             let title = event.sessionTitle ?? ledger.read(.turn, session: session)?.title
-            ledger.record(.turn, session: session, at: now, title: title)
-            if let command = SessionCommand.name(in: event.prompt) {
-                ledger.record(.command, session: session, at: now, title: command)
-                fields["command"] = command
-            }
+            let command = SessionCommand.name(in: event.prompt)
+            if let command { fields["command"] = command }
             let delegated = DelegatedTurn.isDelegated(
                 prompt: event.prompt, thread: ProcessInfo.processInfo.environment["T3CODE_THREAD_ID"])
-            if delegated {
-                ledger.record(.delegated, session: session, at: now)
-                fields["delegated"] = true
-            }
+            if delegated { fields["delegated"] = true }
+            let joined = ledger.recordPrompt(
+                session: session, turnIdentifier: event.turnIdentifier, at: now, title: title, command: command,
+                delegated: delegated)
             ledger.removeEntries(olderThan: ledgerRetention, now: now)
-            fields["recorded"] = "turn start"
+            fields["recorded"] = joined ? "message in the running turn" : "turn start"
             // Another agent's prompt does not mean the person is back at the keyboard.
-            if !delegated, loadSettings(&fields).interruptOnPrompt {
-                fields["interrupt"] = dryRun ? "not sent in a dry run" : interrupt(session: session)
+            if !delegated {
+                let command = promptCommand(interruptOnPrompt: loadSettings(&fields).interruptOnPrompt)
+                fields[command == .interrupt ? "interrupt" : "cancel_held"] =
+                    dryRun ? "not sent in a dry run" : reportPrompt(command, session: session)
             }
             finish(dryRun, fields)
         case "PostToolUse":
@@ -102,6 +102,9 @@ enum HookCommand {
                 ledger.record(.announced, session: session, at: now, title: "\(plan.loudness) \(event.name)")
             } else if event.name == "Notification", facts.approvalAnnouncedRecently, plan.loudness == .silent {
                 ledger.remove(.approval, session: session)
+            }
+            if event.name == "Stop" || event.name == "StopFailure" {
+                ledger.record(.turnEnd, session: session, at: now)
             }
             return (turn, sinceTurn(.note)?.title, facts, plan)
         }
@@ -165,6 +168,8 @@ enum HookCommand {
             request = ServiceRequest(command: .speak, text: text, voice: voice)
             request.speaker = speaker
             request.requestToPerson = requestToPerson
+            request.recordedInHistory = spoken != nil
+            if case .approval = plan.message { request.permissionRequest = true }
         }
         request.priority = plan.urgent ? .urgent : .normal
         request.volume = ProcessInfo.processInfo.environment["TTS_MCP_VOLUME"].flatMap(Float.init)
@@ -190,10 +195,16 @@ enum HookCommand {
         return settings
     }
 
-    /// Asks a running daemon to stop what this prompt makes obsolete. Never starts one: with no
-    /// daemon nothing is playing.
-    private static func interrupt(session: String) -> String {
-        var request = ServiceRequest(command: .interrupt)
+    /// What the daemon is told of the person's prompt. With `interrupt_on_prompt` off it still
+    /// hears of it, since a reply makes its thread's held line stale either way.
+    static func promptCommand(interruptOnPrompt: Bool) -> ServiceRequest.Command {
+        interruptOnPrompt ? .interrupt : .cancelHeld
+    }
+
+    /// Tells a running daemon of a prompt. Never starts one: with no daemon nothing is playing or
+    /// held.
+    private static func reportPrompt(_ command: ServiceRequest.Command, session: String) -> String {
+        var request = ServiceRequest(command: command)
         request.session = session
         do {
             guard let reply = try ServiceClient.sendIfRunning(request, patience: 1) else { return "no daemon running" }

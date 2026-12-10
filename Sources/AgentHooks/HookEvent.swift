@@ -20,6 +20,9 @@ public struct HookEvent: Equatable {
     /// Stop: background tasks and scheduled wakeups still pending. The session will resume by
     /// itself, so the turn is paused rather than finished.
     public var pendingWork: Int
+    /// What the agent program calls the turn: Claude Code's `prompt_id`, Codex's `turn_id`. A
+    /// message sent while the turn runs carries the same one (see `TurnLedger.recordPrompt`).
+    public var turnIdentifier: String?
     /// The event is a subagent's (`agent_id`). Codex gives a subagent its parent's session, so
     /// its prompt is not the person's and its `speak` call is not the parent's.
     public var isSubagent = false
@@ -63,6 +66,7 @@ public struct HookEvent: Equatable {
             turnEndNote: note.flatMap { $0.isEmpty ? nil : $0 },
             pendingWork: ((object["background_tasks"] as? [Any])?.count ?? 0)
                 + ((object["session_crons"] as? [Any])?.count ?? 0))
+        turnIdentifier = text("prompt_id") ?? text("turn_id")
         isSubagent = text("agent_id") != nil
         let response = object["tool_response"] as? [String: Any]
         toolFailed = (response?["isError"] as? Bool ?? response?["is_error"] as? Bool) == true

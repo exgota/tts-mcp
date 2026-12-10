@@ -116,7 +116,10 @@ enum SetupCommand {
                 return print("That was not played: \(reply.error ?? "the service refused").")
             }
             guard let record = outcome(of: identifier) else { return }
-            if let error = record.error {
+            if record.finishedAt == nil {
+                print("The words are waiting: \(record.guardReason ?? "the microphone is in use"). "
+                    + "They play if the microphone is free within 2 minutes. The choice is still kept.")
+            } else if let error = record.error {
                 print("That was not played: \(error).")
             } else if record.loudness != "speech" {
                 let heard = record.loudness == "chime" ? "Only the chime played" : "Nothing played"
@@ -127,12 +130,16 @@ enum SetupCommand {
         }
     }
 
-    /// The record of an alert once it has finished, or nil when the daemon does not say in time.
+    /// The record of an alert once it has finished or its words are held for the microphone, or nil
+    /// when the daemon does not say in time.
     private static func outcome(of identifier: Int) -> AlertRecord? {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
-            let recent = (try? ServiceClient.send(ServiceRequest(command: .status)))?.status?.recent ?? []
-            if let record = recent.last(where: { $0.identifier == identifier }), record.finishedAt != nil { return record }
+            let status = (try? ServiceClient.send(ServiceRequest(command: .status)))?.status
+            if let record = status?.held.last(where: { $0.identifier == identifier }) { return record }
+            if let record = status?.recent.last(where: { $0.identifier == identifier }), record.finishedAt != nil {
+                return record
+            }
             usleep(150_000)
         }
         return nil

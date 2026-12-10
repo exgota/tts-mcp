@@ -2,7 +2,7 @@ import Foundation
 import SpeechEngine
 
 enum ServiceConfiguration {
-    static let version = "1.4.0"
+    static let version = "1.4.1"
     static let agentLabel = "local.tts_mcp.daemon"
     /// Alerts waiting to play. A request beyond this is refused, never silently discarded.
     static let queueLimit = 100
@@ -25,7 +25,9 @@ enum ServiceConfiguration {
 struct ServiceRequest: Codable {
     /// `chime` plays the priority's chime with no words after it. `interrupt` is a new prompt in
     /// `session`: it stops and clears the alerts that prompt makes obsolete (`PromptInterruption`).
-    enum Command: String, Codable { case speak, chime, status, interrupt }
+    /// `cancelHeld` is the same prompt with `interrupt_on_prompt` off: it drops only that session's
+    /// lines whose words wait for the microphone.
+    enum Command: String, Codable { case speak, chime, status, interrupt, cancelHeld }
     var command: Command
     var text: String?
     var voice: String?
@@ -42,6 +44,11 @@ struct ServiceRequest: Codable {
     /// With it the daemon can tell the turn briefly while other threads are speaking
     /// (`CombinedAnnouncement`).
     var requestToPerson: String?
+    /// An approval request, which stays true after a reply: a prompt does not remove it while its
+    /// words are held for the microphone.
+    var permissionRequest: Bool?
+    /// The hook records this line in the history itself, so the daemon does not when it gives it up.
+    var recordedInHistory: Bool?
     /// Whether a Focus is on, as the client read it. macOS keeps the Focus state where a launchd
     /// agent may not read it ("Operation not permitted"), while the agent processes that run the
     /// clients may; `ServiceClient` fills it in.
@@ -77,8 +84,12 @@ struct AlertRecord: Codable {
     var loudness: String?
     /// Why the guards made it quieter than asked.
     var guardReason: String?
+    /// For spoken words: whether other audio was turned down for them, or why not.
+    var ducking: String?
     /// A new prompt stopped it while it played or removed it while it waited.
     var interrupted: Bool?
+    /// When its words were held because the microphone was in use.
+    var heldAt: Double?
     /// It was told in one line with other finished turns; this is the alert that spoke the line.
     var combinedInto: Int?
 }
@@ -89,6 +100,8 @@ struct ServiceStatus: Codable {
     var state: String
     var uptimeSeconds: Double
     var queued: Int
+    /// Alerts whose chime has played and whose words wait for the microphone.
+    var held: [AlertRecord]
     var speaking: Bool
     var completed: Int
     var failed: Int
